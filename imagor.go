@@ -231,6 +231,16 @@ func (app *Imagor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// Check if we should respond with raw image on error
 		if app.ResponseRawOnError && !isBlobEmpty(blob) {
 			e := app.wrapError(err)
+			// Open the reader before writing any status: a source without a body
+			// must be reported as an error, not passed to writeBody as nil.
+			reader, size, rerr := blob.NewReader()
+			if reader == nil {
+				if rerr == nil {
+					rerr = err
+				}
+				app.handleErrorResponse(w, r, rerr)
+				return
+			}
 			app.Logger.Warn("response-raw-on-error",
 				zap.Any("params", p),
 				zap.Error(err),
@@ -239,7 +249,6 @@ func (app *Imagor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// Write error status code but serve raw image
 			w.WriteHeader(e.Code)
 			app.setResponseHeaders(w, r, blob, p)
-			reader, size, _ := blob.NewReader()
 			writeBody(w, r, reader, size)
 			return
 		}
@@ -260,7 +269,17 @@ func (app *Imagor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
-	reader, size, _ := blob.NewReader()
+	reader, size, err := blob.NewReader()
+	if err != nil {
+		app.handleErrorResponse(w, r, err)
+		return
+	}
+	if reader == nil {
+		// A blob that has no reader must never reach writeBody as nil: a recovered
+		// panic here turns into a 500 with a JSON body instead of a crash.
+		app.handleErrorResponse(w, r, ErrInternal)
+		return
+	}
 	writeBody(w, r, reader, size)
 	return
 }
@@ -430,11 +449,14 @@ func (app *Imagor) Do(r *http.Request, p imagorpath.Params) (blob *Blob, err err
 		blob, _, err := app.loadStorage(r, image)
 		return blob, err
 	}
-	return app.suppress(ctx, resultKey, func(ctx context.Context, cb func(*Blob, error)) (*Blob, error) {
+	var isLeader atomic.Bool
+	blob, err = app.suppress(ctx, resultKey, func(ctx context.Context, cb func(*Blob, error)) (*Blob, error) {
+		isLeader.Store(true)
 		var blob *Blob
 		var err error
 		if resultKey != "" && !isRaw {
-			if blob := app.loadResult(r, resultKey, p.Image); blob != nil {
+			if blob := app.loadResult(r, resultKey, p.Image, true); blob != nil {
+				blob.isResult = true
 				return blob, nil
 			}
 		}
@@ -612,6 +634,15 @@ func (app *Imagor) Do(r *http.Request, p imagorpath.Params) (blob *Blob, err err
 
 		return blob, err
 	})
+	if blob != nil && blob.isResult && !isLeader.Load() {
+		// A result storage blob opens its reader with the request that loaded it,
+		// which may have ended by the time a shared flight returns it. Reopen it
+		// with this request so the reader belongs to a live context.
+		if own := app.loadResult(r, resultKey, p.Image, false); own != nil {
+			return own, nil
+		}
+	}
+	return blob, err
 }
 
 // handlePostRequest handles POST upload requests
@@ -634,6 +665,14 @@ func (app *Imagor) handlePostRequest(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		if app.ResponseRawOnError && !isBlobEmpty(blob) {
 			e := app.wrapError(err)
+			reader, size, rerr := blob.NewReader()
+			if reader == nil {
+				if rerr == nil {
+					rerr = err
+				}
+				app.handleErrorResponse(w, r, rerr)
+				return
+			}
 			app.Logger.Warn("response-raw-on-error",
 				zap.Any("params", p),
 				zap.Error(err),
@@ -641,7 +680,6 @@ func (app *Imagor) handlePostRequest(w http.ResponseWriter, r *http.Request) {
 
 			w.WriteHeader(e.Code)
 			app.setResponseHeaders(w, r, blob, p)
-			reader, size, _ := blob.NewReader()
 			writeBody(w, r, reader, size)
 			return
 		}
@@ -657,7 +695,15 @@ func (app *Imagor) handlePostRequest(w http.ResponseWriter, r *http.Request) {
 	// Set response headers
 	app.setResponseHeaders(w, r, blob, p)
 
-	reader, size, _ := blob.NewReader()
+	reader, size, err := blob.NewReader()
+	if err != nil {
+		app.handleErrorResponse(w, r, err)
+		return
+	}
+	if reader == nil {
+		app.handleErrorResponse(w, r, ErrInternal)
+		return
+	}
 	writeBody(w, r, reader, size)
 }
 
@@ -672,13 +718,14 @@ func (app *Imagor) requestWithLoadContext(r *http.Request) *http.Request {
 	return r
 }
 
-func (app *Imagor) loadResult(r *http.Request, resultKey, imageKey string) *Blob {
+// loadResult loads a stored result; checkSource applies the modified time check.
+func (app *Imagor) loadResult(r *http.Request, resultKey, imageKey string, checkSource bool) *Blob {
 	r = app.requestWithLoadContext(r)
 	r = r.WithContext(ContextWithSourceImageKey(r.Context(), imageKey))
 	ctx := r.Context()
 	blob, origin, err := fromStorages(r, app.ResultStorages, resultKey)
 	if err == nil && !isBlobEmpty(blob) {
-		if app.ModifiedTimeCheck && origin != nil && blob.Stat != nil {
+		if checkSource && app.ModifiedTimeCheck && origin != nil && blob.Stat != nil {
 			var sourceStat *Stat
 			var sourceStatErr error
 
@@ -1118,7 +1165,7 @@ func contentETag(blob *Blob) string {
 		sum = blob.Stat.ContentMD5
 	} else {
 		reader, _, err := blob.NewReader()
-		if err != nil {
+		if err != nil || reader == nil {
 			return ""
 		}
 		h := md5.New()
@@ -1278,6 +1325,13 @@ func writeJSONIndent(w http.ResponseWriter, r *http.Request, v interface{}) {
 }
 
 func writeBody(w http.ResponseWriter, r *http.Request, reader io.ReadCloser, size int64) {
+	if reader == nil {
+		// Last line of defence: a blob without a reader must not panic the
+		// process (io.ReadAll/io.Copy on nil). Report a bodyless response as a
+		// clear 500 instead.
+		http.Error(w, "imagor: empty response body", http.StatusInternalServerError)
+		return
+	}
 	defer func() {
 		_ = reader.Close()
 	}()
