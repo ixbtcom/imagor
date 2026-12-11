@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/cshum/imagor"
+	"go.uber.org/zap"
 )
 
 // AllowedSource represents a source the HTTPLoader is allowed to load from.
@@ -56,6 +57,10 @@ func (s AllowedSource) Match(u *url.URL) bool {
 
 // HTTPLoader HTTP Loader implements imagor.Loader interface
 type HTTPLoader struct {
+	// DiagnosticLogger is optional and receives only bounded error categories
+	// and upstream 5xx status codes, never URLs, addresses, headers or errors.
+	DiagnosticLogger *zap.Logger
+
 	// The Transport used to request images, default http.DefaultTransport.
 	Transport http.RoundTripper
 
@@ -214,8 +219,25 @@ func (h *HTTPLoader) Get(r *http.Request, image string) (*imagor.Blob, error) {
 	var blob *imagor.Blob
 	var once sync.Once
 	blob = imagor.NewBlob(func() (io.ReadCloser, int64, error) {
+		var initialSource string
+		if h.DiagnosticLogger != nil {
+			initialSource = "other"
+			if strings.EqualFold(req.URL.Hostname(), "www.ixbt.com") {
+				initialSource = "www.ixbt.com"
+			}
+		}
 		resp, err := client.Do(req)
 		if err != nil {
+			if h.DiagnosticLogger != nil {
+				kind := "transport_error"
+				var netErr net.Error
+				if errors.Is(err, context.Canceled) {
+					kind = "canceled"
+				} else if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
+					kind = "timeout"
+				}
+				h.DiagnosticLogger.Warn("http-loader-source", zap.String("kind", kind), zap.String("initial_source", initialSource))
+			}
 			if errors.Is(err, ErrUnauthorizedRequest) {
 				err = imagor.NewError(
 					fmt.Sprintf("%s: %s", err.Error(), image),
@@ -226,6 +248,9 @@ func (h *HTTPLoader) Get(r *http.Request, image string) (*imagor.Blob, error) {
 					http.StatusNotFound)
 			}
 			return nil, 0, err
+		}
+		if h.DiagnosticLogger != nil && resp.StatusCode >= 500 && resp.StatusCode < 600 {
+			h.DiagnosticLogger.Warn("http-loader-source", zap.String("kind", "http_status"), zap.String("initial_source", initialSource), zap.Int("status", resp.StatusCode))
 		}
 		once.Do(func() {
 			blob.SetContentType(resp.Header.Get("Content-Type"))

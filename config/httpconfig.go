@@ -47,15 +47,22 @@ func withHTTPLoader(fs *flag.FlagSet, cb func() (*zap.Logger, bool)) imagor.Opti
 		httpLoaderBlockNetworks []*net.IPNet
 		httpLoaderDisable       = fs.Bool("http-loader-disable", false,
 			"Disable HTTP Loader")
+		httpLoaderDiagnostic = fs.Bool("http-loader-diagnostic", false,
+			"Log HTTP Loader source 5xx and transport error categories without request data")
 	)
 	fs.Var((*CIDRSliceFlag)(&httpLoaderBlockNetworks), "http-loader-block-networks",
 		"HTTP Loader rejects connections to link local network IP addresses. This options takes a comma separated list of networks in CIDR notation e.g. ::1/128,127.0.0.0/8.")
-	_, _ = cb()
+	logger, _ := cb()
 	return func(app *imagor.Imagor) {
 		if !*httpLoaderDisable {
+			var diagnosticLogger *zap.Logger
+			if *httpLoaderDiagnostic {
+				diagnosticLogger = logger
+			}
 			// fallback with HTTP Loader unless explicitly disabled
 			app.Loaders = append(app.Loaders,
 				httploader.New(
+					httploader.WithDiagnosticLogger(diagnosticLogger),
 					httploader.WithForwardClientHeaders(
 						*httpLoaderForwardClientHeaders || *httpLoaderForwardAllHeaders),
 					httploader.WithAccept(*httpLoaderAccept),
