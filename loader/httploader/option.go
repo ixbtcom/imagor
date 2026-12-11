@@ -6,10 +6,18 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+
+	"go.uber.org/zap"
 )
 
 // Option HTTPLoader option
 type Option func(h *HTTPLoader)
+
+// WithDiagnosticLogger logs HTTP GET source 5xx and transport error categories.
+// A nil logger disables it; events omit request URLs, addresses, headers and errors.
+func WithDiagnosticLogger(logger *zap.Logger) Option {
+	return func(h *HTTPLoader) { h.DiagnosticLogger = logger }
+}
 
 // WithTransport with custom http.RoundTripper transport option
 func WithTransport(transport http.RoundTripper) Option {
