@@ -1,11 +1,13 @@
 package s3storage
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -308,6 +310,47 @@ func TestPut_WithTagging(t *testing.T) {
 
 	require.NoError(t, s.Put(ctx, "/foo/bar.png", imagor.NewBlobFromBytes([]byte("bar"))))
 	assert.Equal(t, "lifecycle=generated&source=imagor", receivedTagging)
+}
+
+func TestPut_RetryableError_SucceedsViaSeekableBody(t *testing.T) {
+	var puts int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			_, _ = io.Copy(io.Discard, r.Body)
+			_ = r.Body.Close()
+			// First PUT attempt returns a retryable 500 so the AWS SDK retries.
+			// A non-seekable Body cannot be rewound for the retry; a seekable one can.
+			if atomic.AddInt32(&puts, 1) == 1 {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("ETag", `"etag"`)
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ts.Close()
+
+	s := New(
+		aws.Config{
+			Region:      "eu-central-1",
+			Credentials: credentials.NewStaticCredentialsProvider("KEY", "SECRET", ""),
+		},
+		"test",
+		WithEndpoint(ts.URL),
+		WithForcePathStyle(true),
+	)
+
+	// A loader-sourced original is a non-seekable stream; emulate it (io.NopCloser
+	// over a bytes.Reader is an io.ReadCloser but NOT an io.Seeker).
+	data := []byte("ORIGINAL-BYTES-0123456789-abcdefghij")
+	blob := imagor.NewBlob(func() (io.ReadCloser, int64, error) {
+		return io.NopCloser(bytes.NewReader(data)), int64(len(data)), nil
+	})
+
+	require.NoError(t, s.Put(context.Background(), "/orig/pic.jpg", blob))
+	assert.GreaterOrEqual(t, atomic.LoadInt32(&puts), int32(2), "expected the SDK to retry")
 }
 
 func TestWithEndpoint(t *testing.T) {
@@ -831,4 +874,54 @@ func TestPutRejectsShortBody(t *testing.T) {
 	assert.Error(t, s.Put(ctx, "/foo/short", blob))
 	_, err := s.Stat(ctx, "/foo/short")
 	assert.ErrorIs(t, err, imagor.ErrNotFound)
+}
+
+func TestContentMD5FromETag(t *testing.T) {
+	assert.Equal(t, "d41d8cd98f00b204e9800998ecf8427e", contentMD5FromETag(`"d41d8cd98f00b204e9800998ecf8427e"`))
+	assert.Equal(t, "d41d8cd98f00b204e9800998ecf8427e", contentMD5FromETag(`"D41D8CD98F00B204E9800998ECF8427E"`))
+	assert.Empty(t, contentMD5FromETag(`"d41d8cd98f00b204e9800998ecf8427e-3"`))
+	assert.Empty(t, contentMD5FromETag(`"abc"`))
+	assert.Empty(t, contentMD5FromETag(""))
+}
+
+func TestCRUDContentMD5(t *testing.T) {
+	ts := fakeS3Server()
+	defer ts.Close()
+	ctx := context.Background()
+	r := (&http.Request{}).WithContext(ctx)
+	s := New(fakeS3Config(ts, "test"), "test", WithEndpoint(ts.URL), WithForcePathStyle(true))
+	require.NoError(t, s.Put(ctx, "/foo/md5", imagor.NewBlobFromBytes([]byte("bar"))))
+
+	stat, err := s.Stat(ctx, "/foo/md5")
+	require.NoError(t, err)
+	assert.Equal(t, "37b51d194a7513e45b56f6524f2d51f2", stat.ContentMD5)
+
+	b, err := s.Get(r, "/foo/md5")
+	require.NoError(t, err)
+	_, err = b.ReadAll()
+	require.NoError(t, err)
+	require.NotNil(t, b.Stat)
+	assert.Equal(t, "37b51d194a7513e45b56f6524f2d51f2", b.Stat.ContentMD5)
+}
+
+func TestFixedBucketResultPrefixIgnoresSourcePrefix(t *testing.T) {
+	ts := fakeS3Server()
+	defer ts.Close()
+	ctx := imagor.ContextWithSourceImageKey(context.Background(), "https://example.com/source.jpg")
+	s := New(fakeS3Config(ts, "test"), "test", WithPathPrefix("/cache"),
+		WithEndpoint(ts.URL), WithForcePathStyle(true))
+	const key = "/cache/processed.webp"
+	require.NoError(t, s.Put(ctx, key, imagor.NewBlobFromBytes([]byte("processed"))))
+	blob, err := s.Get((&http.Request{}).WithContext(ctx), key)
+	require.NoError(t, err)
+	body, err := blob.ReadAll()
+	require.NoError(t, err)
+	assert.Equal(t, "processed", string(body))
+	stat, err := s.Stat(ctx, key)
+	require.NoError(t, err)
+	assert.Equal(t, int64(len(body)), stat.Size)
+	require.ErrorIs(t, s.Put(ctx, "/outside.webp", imagor.NewBlobFromBytes(body)), imagor.ErrInvalid)
+	require.NoError(t, s.Delete(ctx, key))
+	_, err = s.Stat(ctx, key)
+	require.ErrorIs(t, err, imagor.ErrNotFound)
 }

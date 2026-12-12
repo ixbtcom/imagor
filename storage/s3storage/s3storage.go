@@ -1,8 +1,8 @@
 package s3storage
 
 import (
-	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
 	"io"
 	"net/http"
@@ -107,7 +107,7 @@ func (s *S3Storage) resolve(image string) (bucket, key string, ok bool) {
 }
 
 func (s *S3Storage) resolveRequest(ctx context.Context, image string) (bucket, key string, ok bool) {
-	if source := imagor.SourceImageKeyFromContext(ctx); source != "" {
+	if source := imagor.SourceImageKeyFromContext(ctx); s.Bucket == "*" && source != "" {
 		bucket, _, ok = s.resolve(source)
 		if !ok {
 			return "", "", false
@@ -178,6 +178,7 @@ func (s *S3Storage) Get(r *http.Request, image string) (*imagor.Blob, error) {
 					Size:         *out.ContentLength,
 					ETag:         *out.ETag,
 					ModifiedTime: *out.LastModified,
+					ContentMD5:   contentMD5FromETag(*out.ETag),
 				}
 			}
 		})
@@ -201,28 +202,32 @@ func (s *S3Storage) Put(ctx context.Context, image string, blob *imagor.Blob) er
 	if !ok {
 		return imagor.ErrInvalid
 	}
-	reader, size, err := blob.NewReader()
+	// Seekable body: the AWS SDK must be able to seek the body - to compute the
+	// signed payload hash over plain HTTP, and to rewind on a retryable error over
+	// HTTPS (e.g. a connection reset from the SeaweedFS S3 gateway behind HAProxy).
+	// NewReader() yields the raw non-seekable stream for loader-sourced originals,
+	// so those fail with "request stream is not seekable". NewReadSeeker() buffers
+	// into a seekable reader (seekstream) so both paths succeed and the object saves.
+	reader, size, err := blob.NewReadSeeker()
 	if err != nil {
 		return err
 	}
 	defer func() {
 		_ = reader.Close()
 	}()
-	var body io.Reader = reader
 	if size <= 0 {
-		// Size unknown, e.g. an HTTP origin answering without Content-Length.
-		// Buffer the body: S3 needs the real length, and sending 0 makes it
-		// reject the checksum (BadDigest) or store an empty object.
-		buf, err := io.ReadAll(reader)
-		if err != nil {
+		// Determine the real length through the existing file-backed seeker.
+		// Do not duplicate chunked originals into an unbounded memory buffer.
+		if size, err = reader.Seek(0, io.SeekEnd); err != nil {
 			return err
 		}
-		body = bytes.NewReader(buf)
-		size = int64(len(buf))
+		if _, err = reader.Seek(0, io.SeekStart); err != nil {
+			return err
+		}
 	}
 
 	input := &s3.PutObjectInput{
-		Body:          body,
+		Body:          reader,
 		Bucket:        aws.String(bucket),
 		ContentType:   aws.String(blob.ContentType()),
 		ContentLength: aws.Int64(size),
@@ -273,7 +278,21 @@ func (s *S3Storage) Stat(ctx context.Context, image string) (stat *imagor.Stat, 
 		Size:         *head.ContentLength,
 		ETag:         *head.ETag,
 		ModifiedTime: *head.LastModified,
+		ContentMD5:   contentMD5FromETag(aws.ToString(head.ETag)),
 	}, nil
+}
+
+// contentMD5FromETag returns the hex md5 of the object content when the S3 ETag is
+// a plain md5 (single part upload), empty for multipart "<hash>-<parts>" or other ETags
+func contentMD5FromETag(etag string) string {
+	sum := strings.ToLower(strings.Trim(etag, `"`))
+	if len(sum) != 32 {
+		return ""
+	}
+	if _, err := hex.DecodeString(sum); err != nil {
+		return ""
+	}
+	return sum
 }
 
 // Helper function for not found errors

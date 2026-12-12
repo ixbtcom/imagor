@@ -185,6 +185,7 @@ S3_LOADER_BASE_DIR=          # Key prefix directory
 S3_LOADER_PATH_PREFIX=       # URL path prefix
 S3_LOADER_BUCKET_ROUTER_CONFIG=  # YAML config for multi-bucket routing by pattern
 S3_LOADER_ENDPOINT=          # Override S3 endpoint for Loader only
+S3_LOADER_ANONYMOUS=0        # 1: анонимные запросы Loader; по умолчанию false
 
 # Per-component AWS credential overrides for Loader
 AWS_LOADER_ACCESS_KEY_ID=
@@ -221,6 +222,8 @@ AWS_RESULT_STORAGE_SECRET_ACCESS_KEY=
 AWS_RESULT_STORAGE_SESSION_TOKEN=
 AWS_RESULT_STORAGE_REGION=
 ```
+
+`S3_LOADER_ANONYMOUS=1` (CLI: `-s3-loader-anonymous`) отключает подпись запросов обычного и маршрутизируемого S3 Loader, даже если заданы глобальные credentials или `AWS_LOADER_*`. Storage и Result Storage продолжают использовать свои credentials. Явная пара `access_key_id` / `secret_access_key` у бакета в YAML маршрутизатора переопределяет анонимный режим для этого бакета. Подробнее: [Анонимный S3 Loader](./storage-s3.md#анонимный-s3-loader-для-публичных-источников).
 
 ## Google Cloud Storage
 

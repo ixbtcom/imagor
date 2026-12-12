@@ -65,6 +65,20 @@ AWS_RESULT_STORAGE_SESSION_TOKEN
 S3_RESULT_STORAGE_ENDPOINT
 ```
 
+## Анонимный S3 Loader для публичных источников
+
+По умолчанию `S3_LOADER_ANONYMOUS=0` (CLI: `-s3-loader-anonymous=false`): S3 Loader использует глобальные AWS credentials либо отдельные `AWS_LOADER_*`.
+
+Чтобы читать публичные объекты без подписи AWS и без заголовков `Authorization` и `X-Amz-Security-Token`, включите:
+
+```dotenv
+S3_LOADER_ANONYMOUS=1
+```
+
+CLI-эквивалент: `-s3-loader-anonymous`. Флаг действует и на обычный `S3_LOADER_BUCKET`, и на `S3_LOADER_BUCKET_ROUTER_CONFIG`, включая динамические бакеты из `routing_pattern`. Он имеет приоритет над глобальными credentials и явными `AWS_LOADER_*`, но не меняет credentials для Storage и Result Storage. Поэтому чтение публичных источников может оставаться анонимным, а запись оригиналов и результатов — подписанной.
+
+**Исключение для bucket routing:** пара `access_key_id` и `secret_access_key`, явно заданная у бакета в YAML (в правиле, `default_bucket` или `fallback_buckets`), переопределяет анонимные credentials для этого бакета; его запросы будут подписаны. Для полностью анонимного маршрутизатора не задавайте credentials бакетов в YAML.
+
 ## Base Directory And Path Prefix
 
 These settings control different parts of the lookup flow:
