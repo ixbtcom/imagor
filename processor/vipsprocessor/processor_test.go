@@ -6,7 +6,9 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"hash/crc32"
 	"image/gif"
 	"io"
 	"math"
@@ -49,6 +51,69 @@ type nonSeekableReadCloser struct {
 }
 
 func (r *nonSeekableReadCloser) Close() error { return nil }
+
+func TestWrapErrUsesDedicatedStatusForStrictSourceDecode(t *testing.T) {
+	testCases := []struct {
+		name       string
+		message    string
+		expectCode int
+	}{
+		{"stream read error", "source_custom: premature end of data: read error", http.StatusFailedDependency},
+		{"truncated jpeg", "VipsJpeg: premature end of JPEG image", http.StatusFailedDependency},
+		{"invalid crop stays generic", "extract_area: bad extract area", http.StatusNotAcceptable},
+		{"empty vips error stays generic", "vips: empty error buffer", http.StatusNotAcceptable},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			wrapped := WrapErr(errors.New(tc.message))
+			imagorErr, ok := wrapped.(imagor.Error)
+			require.True(t, ok)
+			assert.Equal(t, tc.expectCode, imagorErr.Code)
+		})
+	}
+}
+
+func TestWrapErrUsesTrackedSourceFailureWhenVipsBufferIsEmpty(t *testing.T) {
+	wrapped := WrapErr(newSourceDependencyError(
+		errors.New("vips: empty error buffer"),
+		context.DeadlineExceeded,
+	))
+	imagorErr, ok := wrapped.(imagor.Error)
+	require.True(t, ok)
+	assert.Equal(t, http.StatusFailedDependency, imagorErr.Code)
+	assert.Contains(t, imagorErr.Message, "vips: empty error buffer")
+}
+
+func TestNoUpscaleCropLargerThanMultiPageSourceOnOneSide(t *testing.T) {
+	v := NewProcessor()
+	require.NoError(t, v.Startup(context.Background()))
+
+	// dancing-banana.gif is 121x128: each box exceeds the source on one side only.
+	for _, tc := range []struct {
+		path          string
+		width, height int
+	}{
+		{"150x100/filters:no_upscale():format(webp)", 121, 100},
+		{"100x150/smart/filters:no_upscale():format(webp)", 100, 128},
+		{"150x100/filters:no_upscale()", 121, 100},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			params := imagorpath.Parse("/unsafe/" + tc.path + "/dancing-banana.gif")
+			blob := imagor.NewBlobFromFile(filepath.Join(testDataDir, "dancing-banana.gif"))
+			out, err := v.Process(context.Background(), blob, params, nil)
+			require.NoError(t, err)
+			ctx := withContext(context.Background())
+			defer contextDone(ctx)
+			img, err := v.NewImage(ctx, out, -1, 1, 0)
+			require.NoError(t, err)
+			defer img.Close()
+			assert.Greater(t, img.Pages(), 1, "animation must be kept")
+			assert.Equal(t, tc.width, img.Width())
+			assert.Equal(t, tc.height, img.PageHeight())
+		})
+	}
+}
 
 // bmpHeaderOnly returns a 24-bit BMP header declaring w x h, with no pixel data.
 func bmpHeaderOnly(w, h int32) []byte {
@@ -142,6 +207,141 @@ func TestProcessor(t *testing.T) {
 			{name: "export avif", path: "filters:format(avif):quality(70)/gopher-front.png", checkTypeOnly: true},
 			{name: "export heif", path: "filters:format(heif):quality(70)/gopher-front.png", checkTypeOnly: true},
 		}, WithDebug(true), WithLogger(zap.NewExample()))
+	})
+	t.Run("truncated PNG source is rejected", func(t *testing.T) {
+		full, err := os.ReadFile(filepath.Join(testDataDir, "gopher-front.png"))
+		require.NoError(t, err)
+		require.Greater(t, len(full), 3000)
+
+		newTruncatedBlob := func() *imagor.Blob {
+			return imagor.NewBlob(func() (io.ReadCloser, int64, error) {
+				return &nonSeekableReadCloser{Reader: bytes.NewReader(full[:3000])}, int64(len(full)), nil
+			})
+		}
+
+		t.Run("thumbnail path", func(t *testing.T) {
+			params := imagorpath.Parse("/unsafe/fit-in/100x0/filters:format(avif)/gopher-front.png")
+			result, err := v.Process(context.Background(), newTruncatedBlob(), params, nil)
+
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "read error")
+			assert.True(t, result == nil || result.IsEmpty(),
+				"a partial decode must not produce a cacheable image")
+		})
+
+		t.Run("full image path", func(t *testing.T) {
+			ctx := withContext(context.Background())
+			defer contextDone(ctx)
+
+			img, err := v.NewImage(ctx, newTruncatedBlob(), 1, 1, 0)
+			if err == nil {
+				defer img.Close()
+				_, err = img.WriteToMemory()
+			}
+
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "read error")
+		})
+
+		t.Run("HTTP response uses retryable dependency status", func(t *testing.T) {
+			app := imagor.New(imagor.WithOptions(
+				imagor.WithUnsafe(true),
+				imagor.WithLoaders(loaderFunc(func(_ *http.Request, _ string) (*imagor.Blob, error) {
+					return newTruncatedBlob(), nil
+				})),
+				imagor.WithProcessors(v),
+			))
+			w := httptest.NewRecorder()
+			app.ServeHTTP(w, httptest.NewRequest(
+				http.MethodGet,
+				"https://example.com/unsafe/fit-in/100x0/filters:format(avif)/gopher-front.png",
+				nil,
+			))
+
+			assert.Equal(t, http.StatusFailedDependency, w.Code)
+			assert.Contains(t, w.Body.String(), "read error")
+		})
+	})
+	t.Run("corrupt zlib PNG source is rejected", func(t *testing.T) {
+		full, err := os.ReadFile(filepath.Join(testDataDir, "gopher-front.png"))
+		require.NoError(t, err)
+		idatPos := bytes.Index(full, []byte("IDAT"))
+		require.Greater(t, idatPos, 4)
+		chunkLen := int(binary.BigEndian.Uint32(full[idatPos-4 : idatPos]))
+		require.Greater(t, chunkLen, 20)
+
+		corruptZlib := append([]byte{}, full...)
+		corruptZlib[idatPos+4+10] ^= 0xff
+		crc := crc32.ChecksumIEEE(corruptZlib[idatPos : idatPos+4+chunkLen])
+		binary.BigEndian.PutUint32(corruptZlib[idatPos+4+chunkLen:idatPos+8+chunkLen], crc)
+
+		badCRC := append([]byte{}, full...)
+		badCRC[idatPos+4+chunkLen] ^= 0x01
+
+		for _, tc := range []struct {
+			name string
+			data []byte
+		}{
+			{"corrupt zlib with valid CRC", corruptZlib},
+			{"IDAT CRC mismatch", badCRC},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Run("thumbnail path", func(t *testing.T) {
+					params := imagorpath.Parse("/unsafe/fit-in/100x0/filters:format(avif)/gopher-front.png")
+					result, err := v.Process(context.Background(), imagor.NewBlobFromBytes(tc.data), params, nil)
+					require.Error(t, err)
+					assert.True(t, result == nil || result.IsEmpty(),
+						"a corrupt PNG must not produce a cacheable image")
+				})
+
+				t.Run("full image path", func(t *testing.T) {
+					ctx := withContext(context.Background())
+					defer contextDone(ctx)
+
+					img, err := v.NewImage(ctx, imagor.NewBlobFromBytes(tc.data), 1, 1, 0)
+					if err == nil {
+						defer img.Close()
+						_, err = img.WriteToMemory()
+					}
+					require.Error(t, err)
+				})
+			})
+		}
+	})
+	// libjpeg reports benign quirks (extraneous bytes before a marker) as warnings.
+	// Browsers render such files, so fail_on=error must keep them: the deprecated
+	// fail=true boolean (fail_on=warning) turned them into hard 406/424 errors and
+	// the image "did not load" in production (2026-11-09).
+	t.Run("benign jpeg warning is tolerated", func(t *testing.T) {
+		full, err := os.ReadFile(filepath.Join(testDataDir, "demo1.jpg"))
+		require.NoError(t, err)
+		require.Greater(t, len(full), 3000)
+
+		junk := bytes.Repeat([]byte{0x11, 0x22, 0x33}, 38) // 114 bytes, as seen in production
+		damaged := append(append([]byte{}, full[:2]...), append(junk, full[2:]...)...)
+		require.Equal(t, len(full)+len(junk), len(damaged))
+
+		t.Run("thumbnail path", func(t *testing.T) {
+			params := imagorpath.Parse("/unsafe/fit-in/100x0/demo1.jpg")
+			result, err := v.Process(context.Background(), imagor.NewBlobFromBytes(damaged), params, nil)
+
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			assert.False(t, result.IsEmpty())
+		})
+
+		t.Run("full image path", func(t *testing.T) {
+			ctx := withContext(context.Background())
+			defer contextDone(ctx)
+
+			img, err := v.NewImage(ctx, imagor.NewBlobFromBytes(damaged), 1, 1, 0)
+			require.NoError(t, err)
+			defer img.Close()
+
+			buf, err := img.WriteToMemory()
+			require.NoError(t, err)
+			assert.NotEmpty(t, buf)
+		})
 	})
 	t.Run("vips lossless filter", func(t *testing.T) {
 		var resultDir = filepath.Join(testDataDir, "golden")
@@ -1892,7 +2092,10 @@ func TestProcessSourceTruncatedImage(t *testing.T) {
 			w := httptest.NewRecorder()
 			app.ServeHTTP(w, httptest.NewRequest(
 				http.MethodGet, "/unsafe/fit-in/100x100/"+image, nil))
-			assert.Equal(t, http.StatusNotAcceptable, w.Code)
+			// Our WrapErr maps truncated JPEG ("premature end of JPEG image") and
+			// truncated PNG ("libpng read error") to 424 Failed Dependency so a
+			// retryable source failure does not look like a permanent 406.
+			assert.Equal(t, http.StatusFailedDependency, w.Code)
 
 			stored := 0
 			require.NoError(t, filepath.Walk(resultDir, func(path string, info os.FileInfo, err error) error {
@@ -1919,7 +2122,23 @@ func TestProcessSourceReadError(t *testing.T) {
 	t.Run("process fails", func(t *testing.T) {
 		out, err := processor.Process(context.Background(), truncatedTestBlob(t, "demo1.jpg"),
 			imagorpath.Params{Image: "demo1.jpg", Width: 100, Height: 100, FitIn: true}, nil)
-		assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
+		var dependencyErr imagor.Error
+		require.ErrorAs(t, err, &dependencyErr)
+		assert.Equal(t, http.StatusFailedDependency, dependencyErr.Code)
+		assert.Nil(t, out)
+	})
+
+	t.Run("clean EOF before declared size fails", func(t *testing.T) {
+		data, err := os.ReadFile(filepath.Join(testDataDir, "demo1.jpg"))
+		require.NoError(t, err)
+		blob := imagor.NewBlob(func() (io.ReadCloser, int64, error) {
+			return &nonSeekableReadCloser{Reader: bytes.NewReader(data)}, int64(len(data) + 10), nil
+		})
+		out, err := processor.Process(context.Background(), blob,
+			imagorpath.Params{Image: "demo1.jpg", Width: 100, Height: 100, FitIn: true}, nil)
+		var dependencyErr imagor.Error
+		require.ErrorAs(t, err, &dependencyErr)
+		assert.Equal(t, http.StatusFailedDependency, dependencyErr.Code)
 		assert.Nil(t, out)
 	})
 
@@ -1941,7 +2160,7 @@ func TestProcessSourceReadError(t *testing.T) {
 		w := httptest.NewRecorder()
 		app.ServeHTTP(w, httptest.NewRequest(
 			http.MethodGet, "/unsafe/fit-in/100x100/demo1.jpg", nil))
-		assert.Equal(t, http.StatusInternalServerError, w.Code)
+		assert.Equal(t, http.StatusFailedDependency, w.Code)
 
 		stored := 0
 		require.NoError(t, filepath.Walk(resultDir, func(path string, info os.FileInfo, err error) error {

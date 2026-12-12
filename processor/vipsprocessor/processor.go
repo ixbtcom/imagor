@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net/http"
 	"runtime"
 	"strings"
 	"sync"
@@ -16,6 +17,27 @@ import (
 	"go.uber.org/zap"
 	"golang.org/x/sync/singleflight"
 )
+
+type sourceDependencyError struct {
+	processErr error
+	readErr    error
+}
+
+func (e *sourceDependencyError) Error() string {
+	if e.processErr != nil {
+		return e.processErr.Error()
+	}
+	return e.readErr.Error()
+}
+
+func (e *sourceDependencyError) Unwrap() error { return e.processErr }
+
+func newSourceDependencyError(processErr, readErr error) error {
+	if readErr == nil {
+		return processErr
+	}
+	return &sourceDependencyError{processErr: processErr, readErr: readErr}
+}
 
 // FilterFunc filter handler function.
 //
@@ -239,6 +261,9 @@ func (v *Processor) newSourceFromBlob(ctx context.Context, blob *imagor.Blob) (*
 	if err != nil {
 		return nil, err
 	}
+	if reporter, ok := reader.(sourceErrorReporter); ok {
+		trackSourceRead(ctx, reporter)
+	}
 	src := vips.NewSource(reader)
 	trackSourceRead(ctx, src)
 	contextDefer(ctx, src.Close)
@@ -350,13 +375,14 @@ func (v *Processor) newThumbnailFromBlob(
 	})
 }
 
-// loadFailOn refuses a truncated source rather than grey-filling it.
+// loadFailOn rejects errors and truncated streams while tolerating benign warnings
+// (e.g. libjpeg "extraneous bytes before marker", which fail_on=warning rejects).
 // bmpload has no fail_on option.
 func loadFailOn(blob *imagor.Blob) vips.FailOn {
 	if blob != nil && blob.BlobType() == imagor.BlobTypeBMP {
 		return vips.FailOnNone
 	}
-	return vips.FailOnTruncated
+	return vips.FailOnError
 }
 
 // unlimitedSupportedByLoader returns true only for blob types whose libvips
@@ -633,6 +659,10 @@ func (v *Processor) animatedThumbnailWithCrop(
 			return
 		}
 	}
+	// Without upscale the frame can stay smaller than the box on one side;
+	// crop to the frame there, as libvips thumbnail does for single-page images.
+	w = min(w, img.Width())
+	h = min(h, img.PageHeight())
 	if crop == vips.InterestingHigh {
 		left = img.Width() - w
 		top = img.PageHeight() - h
@@ -710,6 +740,10 @@ func WrapErr(err error) error {
 	if err == nil {
 		return nil
 	}
+	var sourceErr *sourceDependencyError
+	if errors.As(err, &sourceErr) {
+		return imagor.NewError(sourceErr.Error(), http.StatusFailedDependency)
+	}
 	if e, ok := err.(imagor.Error); ok {
 		return e
 	}
@@ -717,6 +751,14 @@ func WrapErr(err error) error {
 	if strings.HasPrefix(msg, "VipsForeignLoad:") &&
 		strings.HasSuffix(msg, "is not in a known format") {
 		return imagor.ErrUnsupportedFormat
+	}
+	// FailOnError turns a truncated source stream into one of these loader
+	// diagnostics. Give this retryable dependency failure a dedicated status;
+	// generic libvips processing errors remain 406 and must not flood a slow pool.
+	lowerMsg := strings.ToLower(msg)
+	if strings.Contains(lowerMsg, "read error") ||
+		strings.Contains(lowerMsg, "premature end of jpeg image") {
+		return imagor.NewError(msg, http.StatusFailedDependency)
 	}
 	return imagor.NewError(msg, 406)
 }

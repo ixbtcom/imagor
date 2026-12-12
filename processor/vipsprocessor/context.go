@@ -3,8 +3,6 @@ package vipsprocessor
 import (
 	"context"
 	"sync"
-
-	"github.com/cshum/vipsgen/v2/vips818"
 )
 
 // Global resource tracking context (persists across parent/child)
@@ -12,6 +10,10 @@ type contextResourceKey struct{}
 
 type contextResource struct {
 	cbs []func()
+}
+
+type sourceErrorReporter interface {
+	Err() error
 }
 
 func (r *contextResource) Defer(cb func()) {
@@ -133,7 +135,7 @@ type contextSourceReadKey struct{}
 
 type contextSourceRead struct {
 	lock    sync.Mutex
-	sources []*vips.Source
+	sources []sourceErrorReporter
 }
 
 // withSourceReadTracker gives this processing level somewhere to collect the
@@ -145,7 +147,7 @@ func withSourceReadTracker(ctx context.Context) (context.Context, *contextSource
 }
 
 // trackSourceRead records a source opened for this request.
-func trackSourceRead(ctx context.Context, src *vips.Source) {
+func trackSourceRead(ctx context.Context, src sourceErrorReporter) {
 	if t, ok := ctx.Value(contextSourceReadKey{}).(*contextSourceRead); ok {
 		t.lock.Lock()
 		t.sources = append(t.sources, src)

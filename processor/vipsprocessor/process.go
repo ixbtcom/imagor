@@ -125,7 +125,7 @@ type exportParams struct {
 // Process implements imagor.Processor interface
 func (v *Processor) Process(
 	ctx context.Context, blob *imagor.Blob, p imagorpath.Params, load imagor.LoadFunc,
-) (*imagor.Blob, error) {
+) (result *imagor.Blob, retErr error) {
 	if blob == nil {
 		if _, isColor := parseColorImage(p.Image); !isColor {
 			return nil, imagor.ErrInvalid
@@ -133,6 +133,18 @@ func (v *Processor) Process(
 	}
 	ctx, srcReads := withSourceReadTracker(withContext(ctx))
 	defer contextDone(ctx)
+	defer func() {
+		retErr = WrapErr(newSourceDependencyError(retErr, srcReads.err()))
+		if retErr != nil {
+			result = nil
+		}
+	}()
+	return v.process(ctx, blob, p, load)
+}
+
+func (v *Processor) process(
+	ctx context.Context, blob *imagor.Blob, p imagorpath.Params, load imagor.LoadFunc,
+) (*imagor.Blob, error) {
 
 	// Use image cache for preview() requests: known-size, within cache max dims, no bypass conditions.
 	// preview() opts in to base image caching for interactive editing workflows.
@@ -176,10 +188,6 @@ func (v *Processor) Process(
 	// Decode constraints also report into the map for the dispatch loop.
 	img, err := v.loadAndProcess(ctx, blob, p, load, reports)
 	if err != nil {
-		// A failed source read surfaces as a decode error; the read decides the status.
-		if srcErr := srcReads.err(); srcErr != nil {
-			return nil, srcErr
-		}
 		return nil, err
 	}
 	defer img.Close()
@@ -262,9 +270,6 @@ func (v *Processor) Process(
 	for {
 		buf, err := v.export(img, params.format, params.compression, params.quality, params.palette, params.bitdepth, params.stripMetadata, params.lossless)
 		if err != nil {
-			if srcErr := srcReads.err(); srcErr != nil {
-				return nil, srcErr
-			}
 			return nil, WrapErr(err)
 		}
 		if params.maxBytes > 0 && !params.lossless && (params.quality > 10 || params.quality == 0) && params.format != vips.ImageTypePng {
@@ -293,12 +298,6 @@ func (v *Processor) Process(
 				}
 				continue
 			}
-		}
-		// A source that failed partway through still renders, so the failure has
-		// to fail the request here; otherwise the half image is served and cached
-		// under the key.
-		if err := srcReads.err(); err != nil {
-			return nil, err
 		}
 		blob := imagor.NewBlobFromBytes(buf)
 		if typ, ok := params.format.MimeType(); ok {
