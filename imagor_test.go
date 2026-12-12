@@ -54,6 +54,17 @@ func TestWithUnsafe(t *testing.T) {
 	assert.Equal(t, w.Body.String(), jsonStr(ErrSignatureMismatch))
 }
 
+func TestWithTimeoutStatusCode(t *testing.T) {
+	app := New(WithTimeoutStatusCode(http.StatusFailedDependency))
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodGet, "https://example.com/unsafe/example.jpg", nil)
+
+	app.handleErrorResponse(w, r, context.DeadlineExceeded)
+
+	assert.Equal(t, http.StatusFailedDependency, w.Code)
+	assert.JSONEq(t, `{"message":"timeout","status":424}`, w.Body.String())
+}
+
 func TestWithEnablePostRequests(t *testing.T) {
 	logger := zap.NewExample()
 
@@ -764,7 +775,23 @@ func TestParams(t *testing.T) {
 	assert.Empty(t, w.Body.String())
 }
 
-var clock time.Time
+var (
+	clock      time.Time
+	clockMutex sync.Mutex
+)
+
+func currentTestClock() time.Time {
+	clockMutex.Lock()
+	defer clockMutex.Unlock()
+	return clock
+}
+
+func advanceTestClock() time.Time {
+	clockMutex.Lock()
+	defer clockMutex.Unlock()
+	clock = clock.Add(1)
+	return clock
+}
 
 type mapStore struct {
 	l       sync.RWMutex
@@ -805,10 +832,10 @@ func (s *mapStore) Get(r *http.Request, image string) (*Blob, error) {
 func (s *mapStore) Put(ctx context.Context, image string, blob *Blob) error {
 	s.l.Lock()
 	defer s.l.Unlock()
-	clock = clock.Add(1)
+	now := advanceTestClock()
 	s.Map[image] = blob
 	s.SaveCnt[image] = s.SaveCnt[image] + 1
-	s.ModTime[image] = clock
+	s.ModTime[image] = now
 	return nil
 }
 
@@ -1143,7 +1170,7 @@ func TestWithResultStorageNotModified(t *testing.T) {
 	w = httptest.NewRecorder()
 	r = httptest.NewRequest(
 		http.MethodGet, "https://example.com/unsafe/foo", nil)
-	r.Header.Set("If-Modified-Since", clock.Add(time.Hour).Format(http.TimeFormat))
+	r.Header.Set("If-Modified-Since", currentTestClock().Add(time.Hour).Format(http.TimeFormat))
 	app.ServeHTTP(w, r)
 	assert.Equal(t, 304, w.Code)
 	assert.Empty(t, w.Body.String())
@@ -1572,8 +1599,7 @@ func TestWithModifiedTimeCheck(t *testing.T) {
 	assert.Equal(t, 1, resultStore.loadCount("foo"))
 	assert.Equal(t, 1, resultStore.saveCount("foo"))
 
-	clock = clock.Add(1)
-	store.setModTime("foo", clock)
+	store.setModTime("foo", advanceTestClock())
 
 	w = httptest.NewRecorder()
 	app.ServeHTTP(w, httptest.NewRequest(
@@ -4070,4 +4096,167 @@ func TestSharedResultBlobChecksSourceOncePerFlight(t *testing.T) {
 	assert.Equal(t, "result bytes", followerW.Body.String())
 	// A follower that missed the flight checks the source again, so this cannot pass by luck.
 	assert.Equal(t, 1, loader.GetStatCalls(), "source stat calls for one flight")
+}
+
+func TestContentETagFormat(t *testing.T) {
+	cases := map[string]string{
+		"image/jpeg":                "jpeg",
+		"image/png":                 "png",
+		"image/webp":                "webp",
+		"image/avif":                "avif",
+		"image/gif":                 "gif",
+		"application/json":          "json",
+		"text/plain; charset=utf-8": "plain",
+		"":                          "bin",
+	}
+	for contentType, want := range cases {
+		assert.Equal(t, want, etagFormat(contentType), contentType)
+	}
+}
+
+func TestContentETagUsesStoredMD5(t *testing.T) {
+	blob := NewBlobFromBytes([]byte("foo"))
+	blob.Stat = &Stat{ContentMD5: "0123456789abcdef0123456789abcdef"}
+	assert.Equal(t, `"0123456789abcdef0123456789abcdef-plain"`, contentETag(blob))
+
+	blob = NewBlobFromBytes([]byte("foo"))
+	blob.Stat = &Stat{ContentMD5: "not-a-md5"}
+	assert.Equal(t, `"acbd18db4cc2f85cedef654fccc4a4d8-plain"`, contentETag(blob))
+
+	errBlob := NewBlob(func() (io.ReadCloser, int64, error) {
+		return nil, 0, errors.New("boom")
+	})
+	assert.Empty(t, contentETag(errBlob))
+
+	nilReaderBlob := NewBlob(func() (io.ReadCloser, int64, error) {
+		return nil, 0, nil
+	})
+	assert.Empty(t, contentETag(nilReaderBlob))
+	assert.Empty(t, contentETag(nil))
+}
+
+func TestContentETagResponses(t *testing.T) {
+	resultStore := newMapStore()
+	app := New(
+		WithResultStorages(resultStore),
+		WithLoaders(loaderFunc(func(r *http.Request, image string) (*Blob, error) {
+			return NewBlobFromBytes([]byte(image)), nil
+		})),
+		WithUnsafe(true),
+		WithContentETag(true),
+	)
+	const etag = `"acbd18db4cc2f85cedef654fccc4a4d8-plain"`
+	get := func(header map[string]string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodGet, "https://example.com/unsafe/foo", nil)
+		for k, v := range header {
+			r.Header.Set(k, v)
+		}
+		app.ServeHTTP(w, r)
+		return w
+	}
+
+	// свежая генерация уже несёт ETag по содержимому и Last-Modified = время генерации
+	before := time.Now().Truncate(time.Second)
+	w := get(nil)
+	time.Sleep(time.Millisecond * 10) // make sure storage reached
+	assert.Equal(t, 200, w.Code)
+	assert.Equal(t, etag, w.Header().Get("ETag"))
+	freshLM, err := time.Parse(http.TimeFormat, w.Header().Get("Last-Modified"))
+	require.NoError(t, err)
+	assert.False(t, freshLM.Before(before))
+	assert.False(t, freshLM.After(time.Now()))
+
+	// ответ из result storage - тот же ETag, Last-Modified = время записи результата в хранилище
+	storedAt := time.Date(2026, 10, 1, 12, 0, 0, 500, time.FixedZone("MSK", 3*3600))
+	resultStore.l.Lock()
+	resultStore.ModTime["foo"] = storedAt
+	resultStore.l.Unlock()
+	const storedLM = "Thu, 01 Oct 2026 09:00:00 GMT"
+	w = get(nil)
+	assert.Equal(t, 200, w.Code)
+	assert.Equal(t, "foo", w.Body.String())
+	assert.Equal(t, etag, w.Header().Get("ETag"))
+	assert.Equal(t, storedLM, w.Header().Get("Last-Modified"))
+	// повторный ответ даёт ту же дату: ревалидация клиентов опирается на её стабильность
+	w = get(nil)
+	assert.Equal(t, storedLM, w.Header().Get("Last-Modified"))
+
+	// время записи из будущего не уходит наружу (Last-Modified не позже Date)
+	resultStore.l.Lock()
+	resultStore.ModTime["foo"] = time.Now().Add(time.Hour)
+	resultStore.l.Unlock()
+	w = get(nil)
+	futureLM, err := time.Parse(http.TimeFormat, w.Header().Get("Last-Modified"))
+	require.NoError(t, err)
+	assert.False(t, futureLM.After(time.Now()))
+	resultStore.l.Lock()
+	resultStore.ModTime["foo"] = storedAt
+	resultStore.l.Unlock()
+
+	for _, inm := range []string{etag, `"x", ` + etag, "W/" + etag, "*"} {
+		w = get(map[string]string{"If-None-Match": inm})
+		assert.Equal(t, 304, w.Code, inm)
+		assert.Empty(t, w.Body.String(), inm)
+		assert.Equal(t, etag, w.Header().Get("ETag"), inm)
+		assert.Equal(t, storedLM, w.Header().Get("Last-Modified"), inm)
+	}
+
+	// If-None-Match главнее If-Modified-Since
+	w = get(map[string]string{
+		"If-None-Match":     `"other-plain"`,
+		"If-Modified-Since": time.Now().Add(time.Hour).UTC().Format(http.TimeFormat),
+	})
+	assert.Equal(t, 200, w.Code)
+	assert.Equal(t, "foo", w.Body.String())
+
+	w = get(map[string]string{"If-None-Match": etag, "Cache-Control": "no-cache"})
+	assert.Equal(t, 200, w.Code)
+
+	w = httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodHead, "https://example.com/unsafe/foo", nil)
+	r.Header.Set("If-None-Match", etag)
+	app.ServeHTTP(w, r)
+	assert.Equal(t, 304, w.Code)
+}
+
+func TestContentETagWithModifiedTimeCheck(t *testing.T) {
+	resultStore := newMapStore()
+	sourceStore := newMapStore()
+	app := New(
+		WithStorages(sourceStore),
+		WithResultStorages(resultStore),
+		WithLoaders(loaderFunc(func(r *http.Request, image string) (*Blob, error) {
+			return NewBlobFromBytes([]byte("v1")), nil
+		})),
+		WithUnsafe(true),
+		WithModifiedTimeCheck(true),
+		WithContentETag(true),
+	)
+	w := httptest.NewRecorder()
+	app.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "https://example.com/unsafe/fit-in/foo", nil))
+	time.Sleep(time.Millisecond * 10)
+	require.Equal(t, 200, w.Code)
+	first := w.Header().Get("ETag")
+	require.NotEmpty(t, first)
+
+	// исходник обновился позже результата - результат перегенерируется, ETag следует за байтами
+	require.NoError(t, sourceStore.Put(context.Background(), "foo", NewBlobFromBytes([]byte("v2"))))
+	resultStore.l.Lock()
+	resultStore.Map["fit-in/foo"] = NewBlobFromBytes([]byte("v1"))
+	resultStore.ModTime["fit-in/foo"] = currentTestClock().Add(-time.Hour)
+	resultStore.l.Unlock()
+	w = httptest.NewRecorder()
+	app.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "https://example.com/unsafe/fit-in/foo", nil))
+	require.Equal(t, 200, w.Code)
+	assert.Equal(t, "v2", w.Body.String())
+	assert.NotEqual(t, first, w.Header().Get("ETag"))
+}
+
+func TestWriteBodyNilReader(t *testing.T) {
+	w := httptest.NewRecorder()
+	assert.NotPanics(t, func() {
+		writeBody(w, httptest.NewRequest(http.MethodGet, "/", nil), nil, 0)
+	})
+	assert.Equal(t, http.StatusInternalServerError, w.Code)
 }

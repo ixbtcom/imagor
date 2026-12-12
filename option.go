@@ -68,6 +68,16 @@ func WithRequestTimeout(timeout time.Duration) Option {
 	}
 }
 
+// WithTimeoutStatusCode sets the HTTP status returned when the overall request
+// deadline expires. The default remains 408 for backward compatibility.
+func WithTimeoutStatusCode(code int) Option {
+	return func(app *Imagor) {
+		if code >= 400 && code <= 599 {
+			app.TimeoutStatusCode = code
+		}
+	}
+}
+
 // WithCacheHeaderTTL with browser cache header ttl option
 func WithCacheHeaderTTL(ttl time.Duration) Option {
 	return func(app *Imagor) {
@@ -215,6 +225,15 @@ func WithBaseParams(params string) Option {
 func WithModifiedTimeCheck(enabled bool) Option {
 	return func(app *Imagor) {
 		app.ModifiedTimeCheck = enabled
+	}
+}
+
+// WithContentETag with option to set ETag from the md5 of the response body and
+// answer If-None-Match with 304, on fresh and result storage responses alike;
+// Last-Modified is the result storage write time (generation time for a fresh result)
+func WithContentETag(enabled bool) Option {
+	return func(app *Imagor) {
+		app.ContentETag = enabled
 	}
 }
 

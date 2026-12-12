@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/cshum/imagor/imagorpath"
 	"github.com/stretchr/testify/assert"
@@ -271,4 +272,77 @@ func TestNestedPathDebugLogsOnFailurePaths(t *testing.T) {
 				url.QueryEscape("200x200/http://unreachable.example/img.jpg"), nil))
 		assert.Equal(t, 500, w.Code)
 	})
+}
+
+type observedNestedResultStore struct {
+	*mapStore
+	normalRegistered chan struct{}
+	once             sync.Once
+}
+
+func (s *observedNestedResultStore) Get(r *http.Request, key string) (*Blob, error) {
+	if key == "200x200/color:red" && !isNestedRequest(r.Context()) {
+		s.once.Do(func() { close(s.normalRegistered) })
+	}
+	return s.mapStore.Get(r, key)
+}
+
+func TestNestedPathWithQueuedNormalInner(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	outerAtInner := make(chan struct{})
+	resumeNested := make(chan struct{})
+	store := &observedNestedResultStore{mapStore: newMapStore(), normalRegistered: make(chan struct{})}
+	app := New(
+		WithUnsafe(true),
+		WithProcessConcurrency(1),
+		WithProcessQueueSize(1),
+		WithResultStorages(store),
+		WithProcessors(processorFunc(func(ctx context.Context, blob *Blob, p imagorpath.Params, load LoadFunc) (*Blob, error) {
+			if p.Image == "color:red" {
+				return NewBlobFromBytes([]byte("red pixels")), nil
+			}
+			body, err := blob.ReadAll()
+			if err != nil {
+				return nil, err
+			}
+			return NewBlobFromBytes(append([]byte("outer:"), body...)), nil
+		})),
+	)
+	app.GetResultKey = func(r *http.Request, p imagorpath.Params) string {
+		if isNestedRequest(r.Context()) {
+			close(outerAtInner)
+			select {
+			case <-resumeNested:
+			case <-ctx.Done():
+			}
+		}
+		return p.Path
+	}
+	outerDone := make(chan *httptest.ResponseRecorder, 1)
+	innerDone := make(chan *httptest.ResponseRecorder, 1)
+	request := func(path string, done chan<- *httptest.ResponseRecorder) {
+		w := httptest.NewRecorder()
+		app.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "http://example.com/unsafe/"+path, nil).WithContext(ctx))
+		done <- w
+	}
+	go request("400x400/path:200x200/color:red", outerDone)
+	select {
+	case <-outerAtInner:
+	case <-ctx.Done():
+		t.Fatal("outer did not enter its nested request")
+	}
+	go request("200x200/color:red", innerDone)
+	select {
+	case <-store.normalRegistered:
+	case <-ctx.Done():
+		t.Fatal("normal inner did not enter singleflight")
+	}
+	close(resumeNested)
+	outer := <-outerDone
+	inner := <-innerDone
+	require.Equal(t, http.StatusOK, outer.Code, outer.Body.String())
+	require.Equal(t, "outer:red pixels", outer.Body.String())
+	require.Equal(t, http.StatusOK, inner.Code, inner.Body.String())
+	require.Equal(t, "red pixels", inner.Body.String())
 }

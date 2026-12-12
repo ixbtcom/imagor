@@ -2,6 +2,8 @@ package imagor
 
 import (
 	"context"
+	"crypto/md5"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -95,6 +97,7 @@ type Imagor struct {
 	ResultStorages         []Storage
 	Processors             []Processor
 	RequestTimeout         time.Duration
+	TimeoutStatusCode      int
 	LoadTimeout            time.Duration
 	SaveTimeout            time.Duration
 	ProcessTimeout         time.Duration
@@ -109,6 +112,7 @@ type Imagor struct {
 	PassthroughFormats     []BlobType
 	SanitizeSVG            bool
 	ModifiedTimeCheck      bool
+	ContentETag            bool
 	DisableErrorBody       bool
 	DisableParamsEndpoint  bool
 	EnablePostRequests     bool
@@ -117,23 +121,26 @@ type Imagor struct {
 	Logger                 *zap.Logger
 	Debug                  bool
 
-	g          singleflight.Group
-	sema       *semaphore.Weighted
-	queueSema  *semaphore.Weighted
-	baseParams imagorpath.Params
+	g           singleflight.Group
+	nestedGroup singleflight.Group
+	saveGroup   singleflight.Group
+	sema        *semaphore.Weighted
+	queueSema   *semaphore.Weighted
+	baseParams  imagorpath.Params
 }
 
 // New create new Imagor
 func New(options ...Option) *Imagor {
 	app := &Imagor{
-		Logger:         zap.NewNop(),
-		RequestTimeout: time.Second * 30,
-		LoadTimeout:    time.Second * 20,
-		SaveTimeout:    time.Second * 20,
-		ProcessTimeout: time.Second * 20,
-		CacheHeaderTTL: time.Hour * 24 * 7,
-		CacheHeaderSWR: time.Hour * 24,
-		SanitizeSVG:    true,
+		Logger:            zap.NewNop(),
+		RequestTimeout:    time.Second * 30,
+		TimeoutStatusCode: http.StatusRequestTimeout,
+		LoadTimeout:       time.Second * 20,
+		SaveTimeout:       time.Second * 20,
+		ProcessTimeout:    time.Second * 20,
+		CacheHeaderTTL:    time.Hour * 24 * 7,
+		CacheHeaderSWR:    time.Hour * 24,
+		SanitizeSVG:       true,
 	}
 	for _, option := range options {
 		option(app)
@@ -225,7 +232,7 @@ func (app *Imagor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		// Check if we should respond with raw image on error
 		if app.ResponseRawOnError && !isBlobEmpty(blob) {
-			e := WrapError(err)
+			e := app.wrapError(err)
 			// The bytes decide the type; markup is never served from this origin.
 			contentType := rawOnErrorContentType(blob)
 			if isMarkupContentType(contentType) {
@@ -261,13 +268,24 @@ func (app *Imagor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	app.setResponseHeaders(w, r, blob, p)
-	if blob != nil && checkStatNotModified(w, r, blob.Stat) {
+	if app.ContentETag {
+		if checkContentNotModified(w, r, contentETag(blob), contentLastModified(blob, time.Now())) {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+	} else if blob != nil && checkStatNotModified(w, r, blob.Stat) {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
 	reader, size, err := blob.NewReader()
 	if err != nil {
 		app.handleErrorResponse(w, r, err)
+		return
+	}
+	if reader == nil {
+		// A blob that has no reader must never reach writeBody as nil: a recovered
+		// panic here turns into a 500 with a JSON body instead of a crash.
+		app.handleErrorResponse(w, r, ErrInternal)
 		return
 	}
 	writeBody(w, r, reader, size)
@@ -554,7 +572,11 @@ func (app *Imagor) Do(r *http.Request, p imagorpath.Params) (blob *Blob, err err
 				storageKey = app.StoragePathStyle.Hash(p.Image)
 			}
 			go func(ctx context.Context, blob *Blob) {
-				app.saveWithErrorHandling(ctx, app.Storages, storageKey, blob)
+				// Variants have distinct result keys but share one original save.
+				_, _, _ = app.saveGroup.Do(storageKey, func() (interface{}, error) {
+					app.saveWithErrorHandling(ctx, app.Storages, storageKey, blob)
+					return nil, nil
+				})
 				close(doneSave)
 			}(ctx, blob)
 		}
@@ -671,7 +693,7 @@ func (app *Imagor) handlePostRequest(w http.ResponseWriter, r *http.Request) {
 	blob, err := checkBlob(app.Do(r, p))
 	if err != nil {
 		if app.ResponseRawOnError && !isBlobEmpty(blob) {
-			e := WrapError(err)
+			e := app.wrapError(err)
 			contentType := rawOnErrorContentType(blob)
 			if isMarkupContentType(contentType) {
 				app.handleErrorResponse(w, r, err)
@@ -708,7 +730,15 @@ func (app *Imagor) handlePostRequest(w http.ResponseWriter, r *http.Request) {
 	// Set response headers
 	app.setResponseHeaders(w, r, blob, p)
 
-	reader, size, _ := blob.NewReader()
+	reader, size, err := blob.NewReader()
+	if err != nil {
+		app.handleErrorResponse(w, r, err)
+		return
+	}
+	if reader == nil {
+		app.handleErrorResponse(w, r, ErrInternal)
+		return
+	}
 	writeBody(w, r, reader, size)
 }
 
@@ -1002,11 +1032,17 @@ func (app *Imagor) suppress(
 	cb := func(blob *Blob, err error) {
 		chanCb <- singleflight.Result{Val: blob, Err: err}
 	}
+	group := &app.g
+	if app.sema != nil && isNestedRequest(ctx) {
+		// The parent holds a process slot; ordinary work may be waiting for it.
+		// Deduplicate nested work separately so it never joins that wait cycle.
+		group = &app.nestedGroup
+	}
 	var isCanceled atomic.Bool
-	ch := app.g.DoChan(key, func() (v interface{}, err error) {
+	ch := group.DoChan(key, func() (v interface{}, err error) {
 		v, err = fn(context.WithValue(ctx, suppressKey{key}, true), cb)
 		if errors.Is(err, context.Canceled) {
-			app.g.Forget(key)
+			group.Forget(key)
 			isCanceled.Store(true)
 		}
 		return v, err
@@ -1093,13 +1129,23 @@ func (app *Imagor) handleErrorResponse(w http.ResponseWriter, r *http.Request, e
 		w.WriteHeader(499)
 		return
 	}
-	e := WrapError(err)
+	e := app.wrapError(err)
 	if app.DisableErrorBody {
 		w.WriteHeader(e.Code)
 		return
 	}
 	w.WriteHeader(e.Code)
 	writeJSON(w, r, e)
+}
+
+func (app *Imagor) wrapError(err error) Error {
+	e := WrapError(err)
+	if e.Code == http.StatusRequestTimeout {
+		if app.TimeoutStatusCode != 0 {
+			e.Code = app.TimeoutStatusCode
+		}
+	}
+	return e
 }
 
 func (app *Imagor) debugLog() {
@@ -1167,6 +1213,99 @@ func checkStatNotModified(w http.ResponseWriter, r *http.Request, stat *Stat) bo
 		}
 	}
 	return isETagMatch || isNotModified
+}
+
+// contentETag returns a strong ETag "<md5>-<format>" of the blob content,
+// taking the md5 from Stat.ContentMD5 when the storage provided it, or empty on read error
+func contentETag(blob *Blob) string {
+	if blob == nil {
+		return ""
+	}
+	// ContentType initialises the blob, which lets lazy storages such as S3 fill Stat
+	format := etagFormat(blob.ContentType())
+	sum := ""
+	if blob.Stat != nil && isHexMD5(blob.Stat.ContentMD5) {
+		sum = blob.Stat.ContentMD5
+	} else {
+		reader, _, err := blob.NewReader()
+		if err != nil || reader == nil {
+			return ""
+		}
+		h := md5.New()
+		_, err = io.Copy(h, reader)
+		_ = reader.Close()
+		if err != nil {
+			return ""
+		}
+		sum = hex.EncodeToString(h.Sum(nil))
+	}
+	return fmt.Sprintf("%q", sum+"-"+format)
+}
+
+// isHexMD5 reports whether s is a lowercase hex md5 digest
+func isHexMD5(s string) bool {
+	if len(s) != 32 {
+		return false
+	}
+	for _, c := range s {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// etagFormat returns the ETag format suffix of a content type: image/avif -> avif
+func etagFormat(contentType string) string {
+	mediaType, _, _ := strings.Cut(contentType, ";")
+	_, sub, _ := strings.Cut(strings.TrimSpace(mediaType), "/")
+	var b strings.Builder
+	for _, c := range strings.ToLower(sub) {
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '+' || c == '-' {
+			b.WriteRune(c)
+		}
+	}
+	if b.Len() == 0 {
+		return "bin"
+	}
+	return b.String()
+}
+
+// contentLastModified returns the Last-Modified of a response: the time the result was
+// written to its storage, or for a freshly generated blob (no Stat) the generation time.
+// The value stays the same for every later response served from the storage until the
+// result is regenerated, so clients can revalidate with If-Modified-Since. It never
+// exceeds now (Last-Modified must not be later than Date) and has second precision.
+func contentLastModified(blob *Blob, now time.Time) time.Time {
+	t := now
+	if blob != nil && blob.Stat != nil && !blob.Stat.ModifiedTime.IsZero() && blob.Stat.ModifiedTime.Before(now) {
+		t = blob.Stat.ModifiedTime
+	}
+	return t.UTC().Truncate(time.Second)
+}
+
+// checkContentNotModified sets the content ETag and Last-Modified (replacing the ones that
+// came from blob.Header) and reports whether If-None-Match matches the ETag;
+// If-Modified-Since is not used here (RFC 9110 13.1.3: If-None-Match takes precedence,
+// the caches in front answer If-Modified-Since themselves from the stored Last-Modified)
+func checkContentNotModified(w http.ResponseWriter, r *http.Request, etag string, lastModified time.Time) bool {
+	w.Header().Del("Last-Modified")
+	w.Header().Del("ETag")
+	if etag == "" {
+		return false
+	}
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Last-Modified", lastModified.Format(http.TimeFormat))
+	if strings.Contains(r.Header.Get("Cache-Control"), "no-cache") {
+		return false
+	}
+	for _, candidate := range strings.Split(r.Header.Get("If-None-Match"), ",") {
+		candidate = strings.TrimPrefix(strings.TrimSpace(candidate), "W/")
+		if candidate == "*" || candidate == etag {
+			return true
+		}
+	}
+	return false
 }
 
 func getTtl(p imagorpath.Params, defaultTtl time.Duration) time.Duration {
@@ -1264,6 +1403,13 @@ func setRawOnErrorHeaders(w http.ResponseWriter, contentType string, size int64)
 }
 
 func writeBody(w http.ResponseWriter, r *http.Request, reader io.ReadCloser, size int64) {
+	if reader == nil {
+		// Last line of defence: a blob without a reader must not panic the
+		// process (io.ReadAll/io.Copy on nil). Report a bodyless response as a
+		// clear 500 instead.
+		http.Error(w, "imagor: empty response body", http.StatusInternalServerError)
+		return
+	}
 	defer func() {
 		_ = reader.Close()
 	}()

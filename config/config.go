@@ -48,6 +48,8 @@ func NewImagor(
 			"Output JPEG format automatically if JPEG or no specific format is requested")
 		imagorRequestTimeout = fs.Duration("imagor-request-timeout",
 			time.Second*30, "Timeout for performing imagor request")
+		imagorTimeoutStatusCode = fs.Int("imagor-timeout-status-code",
+			408, "HTTP status returned when the overall imagor request times out")
 		imagorLoadTimeout = fs.Duration("imagor-load-timeout",
 			0, "Timeout for imagor Loader request, should be smaller than imagor-request-timeout")
 		imagorSaveTimeout = fs.Duration("imagor-save-timeout",
@@ -70,6 +72,8 @@ func NewImagor(
 			false, "imagor HTTP Cache-Control header no-cache for successful image response")
 		imagorModifiedTimeCheck = fs.Bool("imagor-modified-time-check", false,
 			"Check modified time of result image against the source image. This eliminates stale result but require more lookups")
+		imagorContentETag = fs.Bool("imagor-content-etag", false,
+			"Set ETag from the md5 of the response body on every response and answer If-None-Match with 304; Last-Modified is the result storage write time (generation time for a fresh result)")
 		imagorDisableErrorBody       = fs.Bool("imagor-disable-error-body", false, "imagor disable response body on error")
 		imagorDisableParamsEndpoint  = fs.Bool("imagor-disable-params-endpoint", false, "imagor disable /params endpoint")
 		imagorResponseRawOnError     = fs.Bool("imagor-response-raw-on-error", false, "imagor response with the raw unprocessed source on error, unless it is markup")
@@ -118,6 +122,7 @@ func NewImagor(
 		imagor.WithBasePathRedirect(*imagorBasePathRedirect),
 		imagor.WithBaseParams(*imagorBaseParams),
 		imagor.WithRequestTimeout(*imagorRequestTimeout),
+		imagor.WithTimeoutStatusCode(*imagorTimeoutStatusCode),
 		imagor.WithLoadTimeout(*imagorLoadTimeout),
 		imagor.WithSaveTimeout(*imagorSaveTimeout),
 		imagor.WithProcessTimeout(*imagorProcessTimeout),
@@ -131,6 +136,7 @@ func NewImagor(
 		imagor.WithAutoJXL(*imagorAutoJXL),
 		imagor.WithAutoJPEG(*imagorAutoJPEG),
 		imagor.WithModifiedTimeCheck(*imagorModifiedTimeCheck),
+		imagor.WithContentETag(*imagorContentETag),
 		imagor.WithDisableErrorBody(*imagorDisableErrorBody),
 		imagor.WithDisableParamsEndpoint(*imagorDisableParamsEndpoint),
 		imagor.WithResponseRawOnError(*imagorResponseRawOnError),
