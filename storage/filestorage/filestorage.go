@@ -2,8 +2,10 @@ package filestorage
 
 import (
 	"context"
+	"crypto/md5"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -12,12 +14,16 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/cshum/imagor"
 	"github.com/cshum/imagor/imagorpath"
 )
+
+// contentMD5Xattr is the extended attribute holding "<md5>:<size>" of a stored file
+const contentMD5Xattr = "user.imagor.md5"
 
 var dotFileRegex = regexp.MustCompile("/\\.")
 
@@ -102,7 +108,38 @@ func (s *FileStorage) Get(_ *http.Request, image string) (*imagor.Blob, error) {
 		}
 		return nil
 	})
+	if blob.Err() == nil && blob.Stat != nil {
+		blob.Stat.ContentMD5 = contentMD5(image, blob.Stat.Size)
+	}
 	return blob, blob.Err()
+}
+
+// contentMD5 returns the hex md5 of the file content from its "<md5>:<size>" attribute
+// when the size still matches, otherwise hashes the file and stores the attribute (best effort)
+func contentMD5(path string, size int64) string {
+	if sum, n, ok := strings.Cut(getContentMD5Xattr(path), ":"); ok &&
+		len(sum) == 32 && n == strconv.FormatInt(size, 10) {
+		if _, err := hex.DecodeString(sum); err == nil {
+			return sum
+		}
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer func() {
+		_ = f.Close()
+	}()
+	h := md5.New()
+	n, err := io.Copy(h, f)
+	if err != nil || n != size {
+		return ""
+	}
+	sum := hex.EncodeToString(h.Sum(nil))
+	// on the open descriptor: if Put replaced the path meanwhile, the attribute
+	// lands on the inode that was hashed, never on the new file
+	_ = setContentMD5Fd(f, sum+":"+strconv.FormatInt(n, 10))
+	return sum
 }
 
 // Put implements imagor.Storage interface
@@ -144,7 +181,8 @@ func (s *FileStorage) Put(_ context.Context, image string, blob *imagor.Blob) (e
 			_ = os.Remove(tmp)
 		}
 	}()
-	n, err := io.Copy(w, reader)
+	h := md5.New()
+	n, err := io.Copy(io.MultiWriter(w, h), reader)
 	if err != nil {
 		return
 	}
@@ -156,6 +194,7 @@ func (s *FileStorage) Put(_ context.Context, image string, blob *imagor.Blob) (e
 	if err = w.Sync(); err != nil {
 		return
 	}
+	_ = setContentMD5Fd(w, hex.EncodeToString(h.Sum(nil))+":"+strconv.FormatInt(n, 10))
 	if err = w.Close(); err != nil {
 		return
 	}
