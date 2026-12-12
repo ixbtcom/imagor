@@ -68,18 +68,41 @@ func (v *Processor) loadImageFromBMPContext(ctx context.Context, r io.Reader) (*
 	return img, nil
 }
 
+type readErrorTracker struct {
+	r   io.Reader
+	err error
+}
+
+func (t *readErrorTracker) Read(p []byte) (int, error) {
+	n, err := t.r.Read(p)
+	if err != nil && err != io.EOF && t.err == nil {
+		t.err = err
+	}
+	return n, err
+}
+
+func (t *readErrorTracker) Err() error { return t.err }
+
 func (v *Processor) loadImageFromBMPBlob(ctx context.Context, blob *imagor.Blob) (*vips.Image, error) {
 	if !v.Unlimited && blob.Size() > estimateMaxBMPFileSize(int64(v.MaxResolution)) {
 		return nil, imagor.ErrMaxResolutionExceeded
 	}
-	r, _, err := blob.NewReader()
+	r, err := v.newSourceReaderFromBlob(blob)
 	if err != nil {
 		return nil, err
 	}
 	defer func() {
 		_ = r.Close()
 	}()
-	return v.loadImageFromBMPContext(ctx, r)
+	var reader io.Reader = r
+	if reporter, ok := r.(sourceErrorReporter); ok {
+		trackSourceRead(ctx, reporter)
+	} else {
+		tracker := &readErrorTracker{r: r}
+		trackSourceRead(ctx, tracker)
+		reader = tracker
+	}
+	return v.loadImageFromBMPContext(ctx, reader)
 }
 
 // fallbackBufferLimit is the memory a decode at MaxResolution would cost;

@@ -10,11 +10,15 @@ import (
 	"image/draw"
 	"io"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"runtime"
 	"testing"
 
 	"github.com/cshum/imagor"
+	"github.com/cshum/imagor/storage/filestorage"
 	"github.com/cshum/vipsgen/v2/vips818"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -569,6 +573,107 @@ func TestNewImageFromBlobDirectBMP(t *testing.T) {
 		require.NoError(t, p.Startup(context.Background()))
 		assert.False(t, p.directBMP)
 	})
+}
+
+func TestDirectBMPSourceReadTracking(t *testing.T) {
+	p := NewProcessor()
+	require.NoError(t, p.Startup(context.Background()))
+
+	full24, err := os.ReadFile("../../testdata/bmp_24.bmp")
+	require.NoError(t, err)
+	require.Greater(t, len(full24), 100)
+
+	// Valid RLE8 4x2 BMP cut on a command boundary (no 00 01 EOF marker).
+	// Without source read tracking, decodeBMPRLE returns nil on io.EOF and
+	// Imagor would serve 200 OK and cache a partially decoded image.
+	rleFull := testBMP{
+		width: 4, height: 2, bpp: 8, compression: biRLE8,
+		numColors: 16, palette: testPalette(16),
+		pixels: []byte{
+			0x01, 7,
+			0x00, 3, 1, 2, 3, 0,
+			0x00, 0x00,
+			0x00, 4, 4, 5, 6, 7,
+			0x00, 0x01,
+		},
+	}.bytes()
+	// Cut right after first row's EOL (0x00, 0x00), so decodeBMPRLE sees clean io.EOF
+	// at a command boundary while declared Content-Length is len(rleFull).
+	rleCut := rleFull[:len(rleFull)-8]
+
+	for _, tc := range []struct {
+		name string
+		blob func() *imagor.Blob
+	}{
+		{
+			name: "streamed BMP with read error returns 424",
+			blob: func() *imagor.Blob {
+				return imagor.NewBlob(func() (io.ReadCloser, int64, error) {
+					return &nonSeekableReadCloser{Reader: &truncatedReader{
+						r:   bytes.NewReader(full24[:len(full24)/2]),
+						err: io.ErrUnexpectedEOF,
+					}}, int64(len(full24)), nil
+				})
+			},
+		},
+		{
+			name: "seekable BMP with read error returns 424",
+			blob: func() *imagor.Blob {
+				return imagor.NewBlob(func() (io.ReadCloser, int64, error) {
+					return &truncatedReader{
+						r:   bytes.NewReader(full24[:len(full24)/2]),
+						err: io.ErrUnexpectedEOF,
+					}, int64(len(full24)), nil
+				})
+			},
+		},
+		{
+			name: "chunked unknown-size BMP with read error returns 424",
+			blob: func() *imagor.Blob {
+				return imagor.NewBlob(func() (io.ReadCloser, int64, error) {
+					return &nonSeekableReadCloser{Reader: &truncatedReader{
+						r:   bytes.NewReader(full24[:len(full24)/2]),
+						err: io.ErrUnexpectedEOF,
+					}}, 0, nil
+				})
+			},
+		},
+		{
+			name: "streamed RLE BMP with clean EOF before declared size returns 424",
+			blob: func() *imagor.Blob {
+				return imagor.NewBlob(func() (io.ReadCloser, int64, error) {
+					return &nonSeekableReadCloser{Reader: bytes.NewReader(rleCut)}, int64(len(rleFull)), nil
+				})
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resultDir := t.TempDir()
+			app := imagor.New(
+				imagor.WithUnsafe(true),
+				imagor.WithLoaders(loaderFunc(func(r *http.Request, image string) (*imagor.Blob, error) {
+					return tc.blob(), nil
+				})),
+				imagor.WithProcessors(p),
+				imagor.WithResultStorages(filestorage.New(resultDir)),
+			)
+			require.NoError(t, app.Startup(context.Background()))
+			t.Cleanup(func() { _ = app.Shutdown(context.Background()) })
+
+			w := httptest.NewRecorder()
+			app.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/unsafe/fit-in/100x100/test.bmp", nil))
+			assert.Equal(t, http.StatusFailedDependency, w.Code, w.Body.String())
+
+			stored := 0
+			require.NoError(t, filepath.Walk(resultDir, func(path string, info os.FileInfo, err error) error {
+				if err == nil && !info.IsDir() {
+					stored++
+				}
+				return nil
+			}))
+			assert.Zero(t, stored, "failed or partial BMP must not be cached in result storage")
+		})
+	}
 }
 
 func loadImageFromBMPXImage(r io.Reader) (*vips.Image, error) {
