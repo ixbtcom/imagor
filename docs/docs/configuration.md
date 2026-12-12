@@ -127,6 +127,7 @@ HTTP_LOADER_FORWARD_CLIENT_HEADERS=1   # Forward all browser client headers to l
 HTTP_LOADER_ACCEPT=*/*                 # Set Accept header and validate Content-Type response
 HTTP_LOADER_MAX_ALLOWED_SIZE=          # Max response size in bytes (0 = unlimited)
 HTTP_LOADER_INSECURE_SKIP_VERIFY_TRANSPORT=1  # Skip TLS verification (not recommended)
+HTTP_LOADER_DIAGNOSTIC=1               # Log source GET 5xx and transport error categories (default off)
 
 HTTP_LOADER_PROXY_URLS=                # Proxy URLs for loader (csv). Proxy is only used if set
 HTTP_LOADER_PROXY_ALLOWED_SOURCES=     # Hosts that use proxy transport (glob, csv)
@@ -138,6 +139,16 @@ HTTP_LOADER_BLOCK_NETWORKS=::1/128,127.0.0.0/8  # Block specific CIDRs (csv), e.
 
 HTTP_LOADER_DISABLE=1                  # Disable HTTP Loader entirely
 ```
+
+When enabled, `http-loader-source` events contain a `kind` (`http_status`,
+`timeout`, `canceled`, or `transport_error`) and, for HTTP 5xx, a `status`.
+`initial_source` is `www.ixbt.com` only for that exact original hostname and
+`other` otherwise. Events do not contain the URL, client or server address,
+headers, or error text; other imagor logs retain their existing fields. The
+status is the final response after redirects, while `initial_source` refers to
+the initial hostname. These are source GET attempts, not client requests: cache,
+singleflight and retries can change their number. The diagnostic does not cover
+S3, HEAD requests, or failures while subsequently reading a response body.
 
 ## File System
 
