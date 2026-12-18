@@ -1,0 +1,65 @@
+# ixbt fork CI (glab.ixbt.site/services/imagor). Upstream CI lives in .github/workflows
+# and does not run here. Gate for merge requests and the default branch:
+# go build + go test ./... against the same libvips base image the Dockerfile builds on.
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_TAG =~ /-ixbt[0-9]+$/
+    - if: $CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "api"
+
+variables:
+  # Must equal ARG BASE_IMAGE in Dockerfile; the job fails on drift.
+  IMAGOR_BASE_IMAGE: ghcr.io/cshum/imagor-base:vips8.18.8-r23
+
+test:
+  stage: test
+  tags: [docker]
+  image: ${IMAGOR_BASE_IMAGE}-dev
+  timeout: 45m
+  variables:
+    GOPATH: $CI_PROJECT_DIR/.go
+    GOFLAGS: -buildvcs=false
+    CGO_ENABLED: "1"
+    PKG_CONFIG_PATH: /opt/imagor/lib/pkgconfig
+    CGO_CFLAGS: -O3 -I/opt/imagor/include
+    CGO_LDFLAGS: -L/opt/imagor/lib -Wl,-rpath,/opt/imagor/lib
+    CGO_CFLAGS_ALLOW: -Xpreprocessor
+    LD_LIBRARY_PATH: /opt/imagor/lib
+  cache:
+    key: go-$CI_JOB_NAME
+    paths: [.go/pkg/mod/]
+  before_script:
+    - |
+      set -eu
+      dockerfile_base=$(sed -n 's/^ARG BASE_IMAGE=//p' Dockerfile)
+      if [ "$dockerfile_base" != "$IMAGOR_BASE_IMAGE" ]; then
+        echo "Dockerfile BASE_IMAGE=$dockerfile_base differs from CI IMAGOR_BASE_IMAGE=$IMAGOR_BASE_IMAGE" >&2
+        exit 1
+      fi
+      go_version=$(sed -n 's/^ARG GOLANG_VERSION=//p' Dockerfile)
+      if ! command -v curl >/dev/null; then
+        echo "installing curl"
+        apt-get update -qq && apt-get install -y -qq --no-install-recommends curl ca-certificates
+      fi
+      fetch() { curl -fsSL --connect-timeout 20 --max-time 600 --retry 2 "$@"; }
+      echo "downloading go${go_version}"
+      fetch -o /tmp/go.tgz "https://go.dev/dl/go${go_version}.linux-amd64.tar.gz"
+      # go.dev publishes the checksum next to the tarball; both come over TLS from the same origin.
+      want=$(fetch "https://go.dev/dl/?mode=json&include=all" \
+        | tr -d ' \n' | grep -o "\"filename\":\"go${go_version}.linux-amd64.tar.gz\"[^}]*" \
+        | sed -n 's/.*"sha256":"\([0-9a-f]*\)".*/\1/p')
+      [ -n "$want" ] || { echo "no published sha256 for go${go_version}" >&2; exit 1; }
+      echo "$want  /tmp/go.tgz" | sha256sum -c -
+      tar -C /usr/local -xzf /tmp/go.tgz
+    - export PATH=/usr/local/go/bin:$GOPATH/bin:$PATH
+    - go version && pkg-config --modversion vips
+  script:
+    - go build -o /tmp/imagor ./cmd/imagor/main.go
+    - /tmp/imagor -version
+    # -p 1: root-package tests assert on 10-13 ms timings and lose the CPU race
+    # against vipsprocessor when packages run in parallel on a shared runner.
+    - go test -count=1 -p 1 ./...

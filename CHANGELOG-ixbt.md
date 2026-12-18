@@ -2,6 +2,8 @@
 
 База: официальный release upstream `v1.10.8` (`7ecaeb0`). Ниже перечислена сохраняемая дельта форка поверх `v1.10.8`.
 
+Источник правды - `glab.ixbt.site/services/imagor` (ветка `master`); GitHub `ixbtcom/imagor` - push-зеркало. Порядок ведения форков: `services/deploy`, `docs/runbooks/forks.md`.
+
 ## Сохраняемая дельта форка
 
 - **Сохранение в S3 и отсутствие лишней копии в RAM:** `Put` передаёт тело через `Blob.NewReadSeeker()`, чтобы AWS SDK мог вычислять подпись при HTTP и перематывать поток при временной ошибке HTTPS; для original неизвестного размера длина вычисляется через `Seek(0, io.SeekEnd)` и поток перематывается в начало без буферизации целиком в RAM. Нативное поведение `#906`/`#916` (без `Delete` при ошибке записи, `imagorpath.ConfineJoin`) сохранено.
@@ -19,6 +21,7 @@
 - **Обрезка анимации без увеличения:** `animatedThumbnailWithCrop` ограничивает размер извлекаемой области текущими размерами кадра (`min(w, img.Width())`, `min(h, img.PageHeight())`), предотвращая `extract_area: bad extract area` при `no_upscale()`.
 - **Защитные nil-reader проверки:** `ServeHTTP` (обычный путь), `handlePostRequest` (обычный путь) и `writeBody` проверяют `err != nil` и `reader == nil` от `NewReader()`, возвращая `500` вместо паники.
 - **Privacy-safe диагностика HTTP Loader:** `HTTP_LOADER_DIAGNOSTIC` (`-http-loader-diagnostic`, по умолчанию `false`) включает структурное логирование `http-loader-source` только с категорией ошибки (`http_status` 5xx, `timeout`, `canceled`, `transport_error`) и allowlisted `initial_source` (`www.ixbt.com` / `other`) без URL, адресов, заголовков и текста ошибок; адаптировано к `h.client.Do(req)` из `#923`.
+- **CI форка:** `.gitlab-ci.yml` (только в форке) - `go build` и `go test ./...` в `imagor-base:*-dev` на merge request, `master` и тегах `*-ixbtN`; upstream-пайплайны `.github/workflows` в glab не запускаются.
 
 ## Поглощено upstream (`v1.10.1..v1.10.8`)
 
