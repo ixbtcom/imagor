@@ -12,6 +12,7 @@ import (
 	"github.com/cshum/imagor/loader/httploader"
 	"github.com/cshum/imagor/loader/uploadloader"
 	"github.com/cshum/imagor/metrics/prometheusmetrics"
+	"github.com/cshum/imagor/purge"
 	"github.com/cshum/imagor/storage/filestorage"
 	"github.com/stretchr/testify/assert"
 	"go.uber.org/zap"
@@ -435,4 +436,32 @@ func TestLogECSInfoIgnoresDebug(t *testing.T) {
 	logger.Debug("lost-debug-message")
 
 	assert.Empty(t, buf.String())
+}
+
+func TestPurgeConfig(t *testing.T) {
+	t.Run("disabled by default", func(t *testing.T) {
+		srv := CreateServer([]string{})
+		assert.Nil(t, srv.Purge)
+	})
+
+	t.Run("enabled with bind token and max items", func(t *testing.T) {
+		srv := CreateServer([]string{
+			"-imagor-purge-bind", "127.0.0.1:9091",
+			"-imagor-purge-token", "super-secret",
+			"-imagor-purge-max-items", "500",
+		})
+		ps, ok := srv.Purge.(*purge.Server)
+		assert.True(t, ok)
+		assert.Equal(t, "127.0.0.1:9091", ps.Addr)
+		assert.Equal(t, "super-secret", ps.Token)
+		assert.Equal(t, 500, ps.MaxItems)
+	})
+
+	t.Run("panics when bind is set without token", func(t *testing.T) {
+		assert.Panics(t, func() {
+			CreateServer([]string{
+				"-imagor-purge-bind", "127.0.0.1:9091",
+			})
+		})
+	})
 }

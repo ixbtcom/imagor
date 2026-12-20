@@ -36,6 +36,15 @@ type Metrics interface {
 	Shutdown(ctx context.Context) error
 }
 
+// Lifecycle represents an auxiliary background server with Startup and Shutdown lifecycle
+type Lifecycle interface {
+	// Startup controls component startup
+	Startup(ctx context.Context) error
+
+	// Shutdown controls component shutdown
+	Shutdown(ctx context.Context) error
+}
+
 // Server wraps the Service with additional http and app lifecycle handling
 type Server struct {
 	http.Server
@@ -51,6 +60,7 @@ type Server struct {
 	Logger          *zap.Logger
 	Debug           bool
 	Metrics         Metrics
+	Purge           Lifecycle
 }
 
 // New create new Server
@@ -119,6 +129,12 @@ func (s *Server) RunContext(ctx context.Context) {
 		}
 	}
 
+	if !isNil(s.Purge) {
+		if err := s.Purge.Startup(ctx); err != nil {
+			s.Logger.Fatal("purge-startup", zap.Error(err))
+		}
+	}
+
 	<-ctx.Done()
 
 	s.shutdown(context.Background())
@@ -140,6 +156,11 @@ func (s *Server) shutdown(ctx context.Context) {
 	ctx, cancel := context.WithTimeout(ctx, s.ShutdownTimeout)
 	defer cancel()
 	s.Logger.Info("shutdown")
+	if !isNil(s.Purge) {
+		if err := s.Purge.Shutdown(ctx); err != nil {
+			s.Logger.Error("purge-shutdown", zap.Error(err))
+		}
+	}
 	if !isNil(s.Metrics) {
 		if err := s.Metrics.Shutdown(ctx); err != nil {
 			s.Logger.Error("metrics-shutdown", zap.Error(err))

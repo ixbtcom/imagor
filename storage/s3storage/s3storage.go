@@ -282,6 +282,137 @@ func (s *S3Storage) Stat(ctx context.Context, image string) (stat *imagor.Stat, 
 	}, nil
 }
 
+// NormalizeKey implements imagor.StorageLister. Returns the S3 object key for a
+// logical key using this storage's safeChars, PathPrefix, and BaseDir rules.
+func (s *S3Storage) NormalizeKey(key string) (string, bool) {
+	return s.Path(key)
+}
+
+// List implements imagor.StorageLister using paginated ListObjectsV2 calls up
+// to maxItems (truncated is true if more objects exist beyond maxItems).
+func (s *S3Storage) List(ctx context.Context, prefix string, maxItems int) ([]string, bool, error) {
+	bucket, s3Prefix, ok := s.resolveRequest(ctx, prefix)
+	if !ok {
+		return nil, false, imagor.ErrInvalid
+	}
+	var (
+		keys              []string
+		continuationToken *string
+		truncated         bool
+	)
+	for {
+		input := &s3.ListObjectsV2Input{
+			Bucket:            aws.String(bucket),
+			Prefix:            aws.String(s3Prefix),
+			ContinuationToken: continuationToken,
+		}
+		if maxItems > 0 {
+			remaining := maxItems - len(keys)
+			pageSize := remaining + 1
+			if pageSize > 1000 {
+				pageSize = 1000
+			}
+			input.MaxKeys = aws.Int32(int32(pageSize))
+		}
+		out, err := s.Client.ListObjectsV2(ctx, input)
+		if err != nil {
+			if isNotFoundError(err) {
+				return nil, false, nil
+			}
+			return nil, false, err
+		}
+		for _, obj := range out.Contents {
+			if obj.Key == nil {
+				continue
+			}
+			if maxItems > 0 && len(keys) >= maxItems {
+				return keys, true, nil
+			}
+			keys = append(keys, *obj.Key)
+		}
+		if !aws.ToBool(out.IsTruncated) || out.NextContinuationToken == nil || *out.NextContinuationToken == "" {
+			break
+		}
+		if maxItems > 0 && len(keys) >= maxItems {
+			truncated = true
+			break
+		}
+		continuationToken = out.NextContinuationToken
+	}
+	return keys, truncated, nil
+}
+
+const s3DeleteBatchSize = 1000
+
+// DeleteKeys implements imagor.StorageBatchDeleter using batched DeleteObjects
+// calls (up to 1000 keys per request).
+func (s *S3Storage) DeleteKeys(ctx context.Context, keys []string) (absent map[string]bool, errs map[string]error) {
+	absent = make(map[string]bool)
+	errs = make(map[string]error)
+	if len(keys) == 0 {
+		return absent, errs
+	}
+	bucket := s.Bucket
+	if s.Bucket == "*" {
+		source := imagor.SourceImageKeyFromContext(ctx)
+		b, _, ok := s.resolve(source)
+		if !ok {
+			for _, k := range keys {
+				errs[k] = imagor.ErrInvalid
+			}
+			return absent, errs
+		}
+		bucket = b
+	}
+	for start := 0; start < len(keys); start += s3DeleteBatchSize {
+		end := start + s3DeleteBatchSize
+		if end > len(keys) {
+			end = len(keys)
+		}
+		batch := keys[start:end]
+		objs := make([]types.ObjectIdentifier, len(batch))
+		for i, k := range batch {
+			objs[i] = types.ObjectIdentifier{Key: aws.String(k)}
+		}
+		out, err := s.Client.DeleteObjects(ctx, &s3.DeleteObjectsInput{
+			Bucket: aws.String(bucket),
+			Delete: &types.Delete{
+				Objects: objs,
+				Quiet:   aws.Bool(false),
+			},
+		})
+		if err != nil {
+			if isNotFoundError(err) {
+				for _, k := range batch {
+					absent[k] = true
+				}
+				continue
+			}
+			for _, k := range batch {
+				errs[k] = err
+			}
+			continue
+		}
+		for _, delErr := range out.Errors {
+			k := aws.ToString(delErr.Key)
+			code := aws.ToString(delErr.Code)
+			if code == "NoSuchKey" || code == "NotFound" {
+				absent[k] = true
+				continue
+			}
+			msg := aws.ToString(delErr.Message)
+			if msg == "" {
+				msg = code
+			}
+			if msg == "" {
+				msg = "s3 delete error"
+			}
+			errs[k] = errors.New(msg)
+		}
+	}
+	return absent, errs
+}
+
 // contentMD5FromETag returns the hex md5 of the object content when the S3 ETag is
 // a plain md5 (single part upload), empty for multipart "<hash>-<parts>" or other ETags
 func contentMD5FromETag(etag string) string {

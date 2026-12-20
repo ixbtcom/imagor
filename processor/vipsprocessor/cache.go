@@ -44,6 +44,18 @@ func (v *Processor) LoadFromCache(key string, w, h int) (*imagor.Blob, bool) {
 	return v.cache.Get(key)
 }
 
+// DeleteFromCache implements imagor.CacheDeleter. Evicts the entry for key
+// from the in-memory decoded pixel cache (VIPS_CACHE_SIZE) when enabled.
+// Note: libvips's native operation cache (VIPS_MAX_CACHE_*, disabled by default)
+// does not expose per-key eviction through vipsgen.
+func (v *Processor) DeleteFromCache(key string) {
+	if v.cache == nil || key == "" {
+		return
+	}
+	v.cache.Del(key)
+	v.cache.Wait()
+}
+
 // loadOrCache returns a cached blob for the given image path, using the image cache.
 // Cache key is image path only, so the same source serves all requested sizes.
 // If load is non-nil and blob is nil, load is called inside the singleflight to fetch the blob,

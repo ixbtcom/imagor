@@ -53,6 +53,7 @@ const sidebars: SidebarsConfig = {
       items: [
         "metadata-and-exif",
         "in-memory-cache",
+        "purge",
         "color-image",
         "nested-path",
         "benchmarks",

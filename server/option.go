@@ -122,3 +122,10 @@ func WithMetrics(metrics Metrics) Option {
 		s.Metrics = metrics
 	}
 }
+
+// WithPurge with internal HTTP purge server option
+func WithPurge(purge Lifecycle) Option {
+	return func(s *Server) {
+		s.Purge = purge
+	}
+}

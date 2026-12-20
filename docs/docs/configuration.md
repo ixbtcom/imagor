@@ -74,7 +74,7 @@ IMAGOR_BASE_PARAMS=        # Base params applied to all images e.g. filters:wate
 IMAGOR_SIGNER_TYPE=sha1    # URL signature algorithm: sha1, sha256, sha512 (default sha1)
 IMAGOR_SIGNER_TRUNCATE=    # Truncate URL signature to this length
 
-IMAGOR_RESULT_STORAGE_PATH_STYLE=original  # Result storage path style: original, digest, suffix
+IMAGOR_RESULT_STORAGE_PATH_STYLE=original  # Result storage path style: original, digest, suffix, size
 IMAGOR_STORAGE_PATH_STYLE=original         # Loader storage path style: original, digest
 IMAGOR_STORAGE_SKIP_PREFIXES=              # Image prefixes read in place, never saved to Storage (csv)
 
@@ -197,6 +197,7 @@ S3_LOADER_BASE_DIR=          # Key prefix directory
 S3_LOADER_PATH_PREFIX=       # URL path prefix
 S3_LOADER_BUCKET_ROUTER_CONFIG=  # YAML config for multi-bucket routing by pattern
 S3_LOADER_ENDPOINT=          # Override S3 endpoint for Loader only
+S3_LOADER_SAFE_CHARS=        # Override S3_SAFE_CHARS for Loader only. Empty or "default" resets to default S3 escaping
 S3_LOADER_ANONYMOUS=0        # 1: анонимные запросы Loader; по умолчанию false
 
 # Per-component AWS credential overrides for Loader
@@ -213,6 +214,7 @@ S3_STORAGE_ACL=public-read   # Upload ACL (default public-read)
 S3_STORAGE_CLASS=STANDARD    # Storage class: STANDARD (default), REDUCED_REDUNDANCY, STANDARD_IA, ONEZONE_IA, INTELLIGENT_TIERING, GLACIER, DEEP_ARCHIVE
 S3_STORAGE_EXPIRATION=       # Expiration duration e.g. 24h. Default no expiration
 S3_STORAGE_ENDPOINT=         # Override S3 endpoint for Storage only
+S3_STORAGE_SAFE_CHARS=       # Override S3_SAFE_CHARS for Storage only. Empty or "default" resets to default S3 escaping
 
 # Per-component AWS credential overrides for Storage
 AWS_STORAGE_ACCESS_KEY_ID=
@@ -227,6 +229,7 @@ S3_RESULT_STORAGE_PATH_PREFIX=
 S3_RESULT_STORAGE_ACL=public-read
 S3_RESULT_STORAGE_EXPIRATION=
 S3_RESULT_STORAGE_ENDPOINT=
+S3_RESULT_STORAGE_SAFE_CHARS= # Override S3_SAFE_CHARS for Result Storage only. Empty or "default" resets to default S3 escaping
 
 # Per-component AWS credential overrides for Result Storage
 AWS_RESULT_STORAGE_ACCESS_KEY_ID=
@@ -314,6 +317,16 @@ VIPS_CACHE_MAX_WIDTH=2400    # Max image width to cache (default 2400)
 VIPS_CACHE_MAX_HEIGHT=2000   # Max image height to cache (default 2000)
 VIPS_CACHE_TTL=              # Cache entry TTL. 0 = no expiry (LRU eviction only)
 VIPS_CACHE_FORMAT=pixel      # Cache format: pixel (default), png (lossless), webp (lossy)
+```
+
+## Internal HTTP Purge
+
+Optional internal HTTP server exposing `POST /purge` to evict cached source objects, derived results, and in-memory `VIPS_CACHE` entries. Disabled by default. See [HTTP Purge](./purge.md) for the request/response contract and storage behavior.
+
+```dotenv
+IMAGOR_PURGE_BIND=:9091      # Bind address for internal purge HTTP server. Disabled when unset
+IMAGOR_PURGE_TOKEN=          # Required Bearer token when IMAGOR_PURGE_BIND is set (fail-fast if empty)
+IMAGOR_PURGE_MAX_ITEMS=2000  # Max result items listed/processed per purge request (default 2000)
 ```
 
 ## Monitoring

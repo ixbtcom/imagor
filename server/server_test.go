@@ -402,13 +402,15 @@ func TestServerShutdown(t *testing.T) {
 		app := imagor.New(imagor.WithProcessors(processor))
 
 		mockMetrics := &testMetrics{}
-		s := New(app, WithMetrics(mockMetrics), WithShutdownTimeout(time.Second))
+		mockPurge := &testMetrics{}
+		s := New(app, WithMetrics(mockMetrics), WithPurge(mockPurge), WithShutdownTimeout(time.Second))
 
 		ctx := context.Background()
 		s.shutdown(ctx)
 
 		assert.EqualValues(t, 1, processor.ShutdownCnt.Load())
 		assert.Equal(t, 1, mockMetrics.ShutdownCnt)
+		assert.Equal(t, 1, mockPurge.ShutdownCnt)
 	})
 
 	t.Run("shutdown logs errors from metrics server and app", func(t *testing.T) {

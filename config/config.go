@@ -15,6 +15,7 @@ import (
 	"github.com/cshum/imagor"
 	"github.com/cshum/imagor/imagorpath"
 	"github.com/cshum/imagor/metrics/prometheusmetrics"
+	"github.com/cshum/imagor/purge"
 	"github.com/cshum/imagor/server"
 	"github.com/getsentry/sentry-go"
 	"github.com/peterbourgon/ff/v3"
@@ -208,6 +209,10 @@ func CreateServer(args []string, funcs ...Option) (srv *server.Server) {
 		prometheusBind      = fs.String("prometheus-bind", "", "Specify address and port to enable Prometheus metrics, e.g. :5000, prom:7000")
 		prometheusPath      = fs.String("prometheus-path", "/", "Prometheus metrics path")
 		prometheusNamespace = fs.String("prometheus-namespace", prometheusmetrics.DefaultNamespace, "Prometheus metrics namespace")
+
+		imagorPurgeBind     = fs.String("imagor-purge-bind", "", "Specify address and port to enable internal HTTP purge server, e.g. :9091")
+		imagorPurgeToken    = fs.String("imagor-purge-token", "", "Required Bearer token for authenticating requests to the internal HTTP purge server")
+		imagorPurgeMaxItems = fs.Int("imagor-purge-max-items", purge.DefaultMaxItems, "Maximum number of result items listed/processed per purge request")
 	)
 
 	app = NewImagor(fs, func() (*zap.Logger, bool) {
@@ -273,6 +278,19 @@ func CreateServer(args []string, funcs ...Option) (srv *server.Server) {
 		)
 	}
 
+	var ps *purge.Server
+	if *imagorPurgeBind != "" {
+		if strings.TrimSpace(*imagorPurgeToken) == "" {
+			panic("imagor-purge-token is required when imagor-purge-bind is set")
+		}
+		ps = purge.New(app,
+			purge.WithAddr(*imagorPurgeBind),
+			purge.WithToken(*imagorPurgeToken),
+			purge.WithMaxItems(*imagorPurgeMaxItems),
+			purge.WithLogger(logger),
+		)
+	}
+
 	return server.New(app,
 		server.WithAddr(*bind),
 		server.WithPort(*port),
@@ -284,6 +302,7 @@ func CreateServer(args []string, funcs ...Option) (srv *server.Server) {
 		server.WithLogger(logger),
 		server.WithDebug(*debug),
 		server.WithMetrics(pm),
+		server.WithPurge(ps),
 		server.WithSentry(*sentryDsn),
 	)
 }

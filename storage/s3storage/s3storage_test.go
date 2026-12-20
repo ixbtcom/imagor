@@ -3,9 +3,12 @@ package s3storage
 import (
 	"bytes"
 	"context"
+	"encoding/xml"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -924,4 +927,166 @@ func TestFixedBucketResultPrefixIgnoresSourcePrefix(t *testing.T) {
 	require.NoError(t, s.Delete(ctx, key))
 	_, err = s.Stat(ctx, key)
 	require.ErrorIs(t, err, imagor.ErrNotFound)
+}
+
+func TestS3Storage_ListPaginationAndBatchDelete(t *testing.T) {
+	allKeys := []string{
+		"dir/foo.00000000000000000001_100x100.webp",
+		"dir/foo.00000000000000000002_200x200.webp",
+		"dir/foo.00000000000000000003.json",
+		"dir/foo.00000000000000000004_400x400.jpg",
+		"dir/foo.00000000000000000005_500x500.jpg",
+	}
+
+	var listCalls atomic.Int32
+	var deleteBatches atomic.Int32
+	var deletedKeys []string
+
+	type deleteXML struct {
+		Objects []struct {
+			Key string `xml:"Key"`
+		} `xml:"Object"`
+	}
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Query().Get("list-type") == "2" {
+			listCalls.Add(1)
+			prefix := r.URL.Query().Get("prefix")
+			token := r.URL.Query().Get("continuation-token")
+			start := 0
+			if token != "" {
+				start, _ = strconv.Atoi(token)
+			}
+			var matched []string
+			for _, k := range allKeys {
+				if strings.HasPrefix(k, prefix) {
+					matched = append(matched, k)
+				}
+			}
+			// Force small 2-item pages to exercise multi-page continuation.
+			const pageSize = 2
+			end := start + pageSize
+			isTrunc := true
+			nextTok := ""
+			if end >= len(matched) {
+				end = len(matched)
+				isTrunc = false
+			} else {
+				nextTok = strconv.Itoa(end)
+			}
+			var b strings.Builder
+			b.WriteString(`<?xml version="1.0" encoding="UTF-8"?>`)
+			b.WriteString(`<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">`)
+			b.WriteString(`<Name>test</Name>`)
+			b.WriteString(`<Prefix>` + prefix + `</Prefix>`)
+			b.WriteString(fmt.Sprintf(`<KeyCount>%d</KeyCount>`, end-start))
+			b.WriteString(fmt.Sprintf(`<IsTruncated>%v</IsTruncated>`, isTrunc))
+			if nextTok != "" {
+				b.WriteString(`<NextContinuationToken>` + nextTok + `</NextContinuationToken>`)
+			}
+			for _, k := range matched[start:end] {
+				b.WriteString(`<Contents><Key>` + k + `</Key></Contents>`)
+			}
+			b.WriteString(`</ListBucketResult>`)
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(b.String()))
+			return
+		}
+
+		if r.Method == http.MethodPost && r.URL.Query().Has("delete") {
+			deleteBatches.Add(1)
+			body, _ := io.ReadAll(r.Body)
+			var req deleteXML
+			require.NoError(t, xml.Unmarshal(body, &req))
+			var b strings.Builder
+			b.WriteString(`<?xml version="1.0" encoding="UTF-8"?>`)
+			b.WriteString(`<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">`)
+			for _, o := range req.Objects {
+				switch o.Key {
+				case "missing-key":
+					b.WriteString(`<Error><Key>missing-key</Key><Code>NoSuchKey</Code><Message>not found</Message></Error>`)
+				case "denied-key":
+					b.WriteString(`<Error><Key>denied-key</Key><Code>AccessDenied</Code><Message>access denied</Message></Error>`)
+				default:
+					deletedKeys = append(deletedKeys, o.Key)
+					b.WriteString(`<Deleted><Key>` + o.Key + `</Key></Deleted>`)
+				}
+			}
+			b.WriteString(`</DeleteResult>`)
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(b.String()))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer ts.Close()
+
+	cfg := aws.Config{
+		Region:      "us-east-1",
+		Credentials: credentials.NewStaticCredentialsProvider("k", "s", ""),
+	}
+	s := New(cfg, "test", WithEndpoint(ts.URL), WithForcePathStyle(true))
+	ctx := context.Background()
+
+	norm, ok := s.NormalizeKey("dir/foo.")
+	require.True(t, ok)
+	assert.Equal(t, "dir/foo.", norm)
+
+	// Full paginated list across 3 pages.
+	keys, truncated, err := s.List(ctx, "dir/foo.", 10)
+	require.NoError(t, err)
+	assert.False(t, truncated)
+	assert.Equal(t, allKeys, keys)
+	assert.Equal(t, int32(3), listCalls.Load())
+
+	// Truncated list when maxItems < total.
+	keysCap, truncatedCap, err := s.List(ctx, "dir/foo.", 3)
+	require.NoError(t, err)
+	assert.True(t, truncatedCap)
+	assert.Equal(t, allKeys[:3], keysCap)
+
+	// Batch DeleteObjects with >1000 keys (verifies 2 batches), absent, and error handling.
+	batchKeys := make([]string, 0, 1005)
+	for i := 0; i < 1003; i++ {
+		batchKeys = append(batchKeys, fmt.Sprintf("dir/k-%04d", i))
+	}
+	batchKeys = append(batchKeys, "missing-key", "denied-key")
+
+	absent, errs := s.DeleteKeys(ctx, batchKeys)
+	assert.Equal(t, int32(2), deleteBatches.Load())
+	assert.Len(t, deletedKeys, 1003)
+	assert.True(t, absent["missing-key"])
+	assert.NotContains(t, errs, "missing-key")
+	require.Contains(t, errs, "denied-key")
+	assert.Contains(t, errs["denied-key"].Error(), "access denied")
+}
+
+func TestS3Storage_WildcardListAndDeleteKeys(t *testing.T) {
+	ts := fakeS3Server()
+	defer ts.Close()
+
+	ctx := context.Background()
+	cfg := fakeS3Config(ts, "bkt-wild")
+	s := New(cfg, "*", WithEndpoint(ts.URL), WithForcePathStyle(true))
+
+	srcCtx := imagor.ContextWithSourceImageKey(ctx, "bkt-wild/dir/photo.jpg")
+	k1 := "bkt-wild/dir/photo.0123456789abcdef0123_200x200.webp"
+	k2 := "bkt-wild/dir/photo.fedcba9876543210abcd.json"
+	require.NoError(t, s.Put(srcCtx, k1, imagor.NewBlobFromBytes([]byte("r1"))))
+	require.NoError(t, s.Put(srcCtx, k2, imagor.NewBlobFromBytes([]byte("r2"))))
+
+	keys, truncated, err := s.List(srcCtx, "bkt-wild/dir/photo.", 10)
+	require.NoError(t, err)
+	assert.False(t, truncated)
+	assert.ElementsMatch(t, []string{k1, k2}, keys)
+
+	absent, errs := s.DeleteKeys(srcCtx, keys)
+	assert.Empty(t, absent)
+	assert.Empty(t, errs)
+
+	keysAfter, _, err := s.List(srcCtx, "bkt-wild/dir/photo.", 10)
+	require.NoError(t, err)
+	assert.Empty(t, keysAfter)
 }

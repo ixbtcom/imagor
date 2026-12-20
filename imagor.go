@@ -53,6 +53,30 @@ type Stater interface {
 	Stat(ctx context.Context, key string) (*Stat, error)
 }
 
+// StorageLister is an optional Storage interface for listing stored keys
+// matching a logical key prefix (up to maxItems; truncated is true if more
+// matching items exist beyond maxItems).
+type StorageLister interface {
+	// List lists stored keys whose normalized storage path starts with the
+	// normalized form of prefix. At most maxItems keys are returned (if
+	// maxItems <= 0, no cap is applied). truncated is true when additional
+	// matching keys exist beyond maxItems.
+	List(ctx context.Context, prefix string, maxItems int) (keys []string, truncated bool, err error)
+
+	// NormalizeKey returns the storage-normalized key for a logical key,
+	// applying the storage's own safeChars, PathPrefix, and BaseDir rules.
+	NormalizeKey(key string) (string, bool)
+}
+
+// StorageBatchDeleter is an optional Storage interface for deleting stored keys
+// already normalized by StorageLister.List in batches.
+type StorageBatchDeleter interface {
+	// DeleteKeys deletes the given storage-normalized keys and returns keys
+	// that were absent and keys that failed to delete. Keys in neither map
+	// were removed.
+	DeleteKeys(ctx context.Context, keys []string) (absent map[string]bool, errs map[string]error)
+}
+
 // Cacher is an optional Processor interface for in-memory blob caching.
 // LoadFromCache is called by imagor.Do() before loadStorage; on a hit the cached
 // blob is passed directly to Process(), skipping loader/storage I/O entirely.
@@ -63,6 +87,12 @@ type Stater interface {
 // copy per image path and cannot safely serve those requests.
 type Cacher interface {
 	LoadFromCache(key string, w, h int) (*Blob, bool)
+}
+
+// CacheDeleter is an optional Processor interface for evicting a single key
+// from an in-memory processor cache.
+type CacheDeleter interface {
+	DeleteFromCache(key string)
 }
 
 // LoadFunc function handler for Processor to call loader

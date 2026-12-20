@@ -5,6 +5,8 @@ import (
 	"flag"
 	"net"
 	"net/http"
+	"os"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -69,6 +71,12 @@ func WithAWS(fs *flag.FlagSet, cb func() (*zap.Logger, bool)) imagor.Option {
 			"S3 force the request to use path-style addressing s3.amazonaws.com/bucket/key, instead of bucket.s3.amazonaws.com/key")
 		s3SafeChars = fs.String("s3-safe-chars", "",
 			"S3 safe characters to be excluded from image key escape. Set -- for no-op")
+		s3LoaderSafeChars = registerOptionalStringFlag(fs, "s3-loader-safe-chars",
+			"S3 safe characters for S3 Loader to override global s3-safe-chars. Set empty or \"default\" to reset to default S3 escaping, or -- for no-op")
+		s3StorageSafeChars = registerOptionalStringFlag(fs, "s3-storage-safe-chars",
+			"S3 safe characters for S3 Storage to override global s3-safe-chars. Set empty or \"default\" to reset to default S3 escaping, or -- for no-op")
+		s3ResultStorageSafeChars = registerOptionalStringFlag(fs, "s3-result-storage-safe-chars",
+			"S3 safe characters for S3 Result Storage to override global s3-safe-chars. Set empty or \"default\" to reset to default S3 escaping, or -- for no-op")
 
 		s3LoaderBucket = fs.String("s3-loader-bucket", "",
 			"S3 Bucket for S3 Loader. Enable S3 Loader only if this value present")
@@ -182,13 +190,14 @@ func WithAWS(fs *flag.FlagSet, cb func() (*zap.Logger, bool)) imagor.Option {
 			if endpoint == "" {
 				endpoint = *s3Endpoint
 			}
+			storageSafeChars := resolveSafeChars(*s3SafeChars, s3StorageSafeChars, "S3_STORAGE_SAFE_CHARS")
 
 			storage := s3storage.New(storageCfg, *s3StorageBucket,
 				s3storage.WithPathPrefix(*s3StoragePathPrefix),
 				s3storage.WithBaseDir(*s3StorageBaseDir),
 				s3storage.WithACL(*s3StorageACL),
 				s3storage.WithTagging(*s3StorageTagging),
-				s3storage.WithSafeChars(*s3SafeChars),
+				s3storage.WithSafeChars(storageSafeChars),
 				s3storage.WithExpiration(*s3StorageExpiration),
 				s3storage.WithStorageClass(*s3StorageClass),
 				s3storage.WithEndpoint(endpoint),
@@ -208,12 +217,13 @@ func WithAWS(fs *flag.FlagSet, cb func() (*zap.Logger, bool)) imagor.Option {
 			if endpoint == "" {
 				endpoint = *s3Endpoint
 			}
+			loaderSafeChars := resolveSafeChars(*s3SafeChars, s3LoaderSafeChars, "S3_LOADER_SAFE_CHARS")
 
 			storageFactory := func(cfg aws.Config, bucket string, extraOpts ...s3storage.Option) *s3storage.S3Storage {
 				opts := []s3storage.Option{
 					s3storage.WithPathPrefix(*s3LoaderPathPrefix),
 					s3storage.WithBaseDir(*s3LoaderBaseDir),
-					s3storage.WithSafeChars(*s3SafeChars),
+					s3storage.WithSafeChars(loaderSafeChars),
 					s3storage.WithEndpoint(endpoint),
 					s3storage.WithForcePathStyle(*s3ForcePathStyle),
 				}
@@ -228,11 +238,12 @@ func WithAWS(fs *flag.FlagSet, cb func() (*zap.Logger, bool)) imagor.Option {
 			if endpoint == "" {
 				endpoint = *s3Endpoint
 			}
+			loaderSafeChars := resolveSafeChars(*s3SafeChars, s3LoaderSafeChars, "S3_LOADER_SAFE_CHARS")
 
 			loader := s3storage.New(loaderCfg, *s3LoaderBucket,
 				s3storage.WithPathPrefix(*s3LoaderPathPrefix),
 				s3storage.WithBaseDir(*s3LoaderBaseDir),
-				s3storage.WithSafeChars(*s3SafeChars),
+				s3storage.WithSafeChars(loaderSafeChars),
 				s3storage.WithEndpoint(endpoint),
 				s3storage.WithForcePathStyle(*s3ForcePathStyle),
 			)
@@ -245,13 +256,14 @@ func WithAWS(fs *flag.FlagSet, cb func() (*zap.Logger, bool)) imagor.Option {
 			if endpoint == "" {
 				endpoint = *s3Endpoint
 			}
+			resultStorageSafeChars := resolveSafeChars(*s3SafeChars, s3ResultStorageSafeChars, "S3_RESULT_STORAGE_SAFE_CHARS")
 
 			resultStorage := s3storage.New(resultStorageCfg, *s3ResultStorageBucket,
 				s3storage.WithPathPrefix(*s3ResultStoragePathPrefix),
 				s3storage.WithBaseDir(*s3ResultStorageBaseDir),
 				s3storage.WithACL(*s3ResultStorageACL),
 				s3storage.WithTagging(*s3ResultStorageTagging),
-				s3storage.WithSafeChars(*s3SafeChars),
+				s3storage.WithSafeChars(resultStorageSafeChars),
 				s3storage.WithExpiration(*s3ResultStorageExpiration),
 				s3storage.WithStorageClass(*s3StorageClass),
 				s3storage.WithEndpoint(endpoint),
@@ -281,4 +293,44 @@ func createHTTPClient(maxIdleConnsPerHost int) *http.Client {
 	return &http.Client{
 		Transport: transport,
 	}
+}
+
+type optionalStringFlag struct {
+	value string
+	set   bool
+}
+
+func (f *optionalStringFlag) String() string {
+	return f.value
+}
+
+func (f *optionalStringFlag) Set(v string) error {
+	f.value = v
+	f.set = true
+	return nil
+}
+
+func registerOptionalStringFlag(fs *flag.FlagSet, name, usage string) *optionalStringFlag {
+	f := &optionalStringFlag{}
+	fs.Var(f, name, usage)
+	return f
+}
+
+// resolveSafeChars resolves a component's safe-chars setting with inheritance
+// from the global s3-safe-chars value. An explicitly set empty string (via CLI
+// flag or empty env var, which ff.Parse skips) or "default" resets inheritance
+// to standard S3 percent-escaping.
+func resolveSafeChars(global string, override *optionalStringFlag, envKey string) string {
+	var val string
+	if override != nil && override.set {
+		val = override.value
+	} else if envVal, ok := os.LookupEnv(envKey); ok {
+		val = envVal
+	} else {
+		val = global
+	}
+	if strings.EqualFold(val, "default") {
+		return ""
+	}
+	return val
 }

@@ -142,6 +142,26 @@ To disable escaping entirely:
 S3_SAFE_CHARS=--
 ```
 
+### Per-component Safe Chars Overrides
+
+You can override `S3_SAFE_CHARS` individually for each S3 role:
+
+- `S3_LOADER_SAFE_CHARS` (`-s3-loader-safe-chars`)
+- `S3_STORAGE_SAFE_CHARS` (`-s3-storage-safe-chars`)
+- `S3_RESULT_STORAGE_SAFE_CHARS` (`-s3-result-storage-safe-chars`)
+
+Inheritance rules:
+
+- When a per-component variable/flag is **unset**, it inherits `S3_SAFE_CHARS`.
+- When explicitly set to an empty value (`S3_RESULT_STORAGE_SAFE_CHARS=` or `-s3-result-storage-safe-chars=""`) or `"default"`, it resets inheritance (including `--`) back to standard S3 `%XX` escaping (preserving `a-zA-Z0-9/_-.~` and `!"()*`, escaping everything else including non-printable bytes).
+
+Example — read unescaped source keys via S3 Loader while storing percent-escaped keys in S3 Result Storage:
+
+```dotenv
+S3_LOADER_SAFE_CHARS=--
+S3_RESULT_STORAGE_SAFE_CHARS=default
+```
+
 For storage key naming options beyond safe chars, see [Storage and Result Storage Path Style](./storage-path-style.md).
 
 ## Storage Class

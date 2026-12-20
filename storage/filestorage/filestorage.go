@@ -271,3 +271,195 @@ func (s *FileStorage) Stat(_ context.Context, image string) (stat *imagor.Stat, 
 		ModifiedTime: modTime,
 	}, nil
 }
+
+// NormalizeKey implements imagor.StorageLister. Returns the slash-separated
+// path relative to BaseDir for a logical key, using this storage's safeChars,
+// blacklists, PathPrefix, and BaseDir confinement.
+func (s *FileStorage) NormalizeKey(key string) (string, bool) {
+	p, ok := s.Path(key)
+	if !ok {
+		return "", false
+	}
+	rel, err := filepath.Rel(filepath.Clean(s.BaseDir), p)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", false
+	}
+	return filepath.ToSlash(rel), true
+}
+
+// List implements imagor.StorageLister. Reads the parent directory of the
+// normalized prefix without following symlinks and confined strictly within BaseDir.
+func (s *FileStorage) List(ctx context.Context, prefix string, maxItems int) ([]string, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	p, ok := s.Path(prefix)
+	if !ok {
+		return nil, false, imagor.ErrInvalid
+	}
+	cleanBase := filepath.Clean(s.BaseDir)
+	dir := filepath.Dir(p)
+	basePrefix := filepath.Base(p)
+	if !withinBase(cleanBase, dir) {
+		return nil, false, imagor.ErrInvalid
+	}
+	dirExists, dirSafe, err := checkDirUnderBase(cleanBase, dir)
+	if err != nil {
+		return nil, false, err
+	}
+	if !dirExists || !dirSafe {
+		return nil, false, nil
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	var (
+		keys      []string
+		truncated bool
+	)
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+		if entry.IsDir() {
+			continue
+		}
+		typ := entry.Type()
+		if typ&os.ModeSymlink != 0 || !typ.IsRegular() {
+			continue
+		}
+		name := entry.Name()
+		if !strings.HasPrefix(name, basePrefix) {
+			continue
+		}
+		full := filepath.Join(dir, name)
+		if !withinBase(cleanBase, full) {
+			continue
+		}
+		fi, lerr := os.Lstat(full)
+		if lerr != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+			continue
+		}
+		rel, rerr := filepath.Rel(cleanBase, full)
+		if rerr != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			continue
+		}
+		slashRel := filepath.ToSlash(rel)
+		if s.isBlacklisted("/" + slashRel) {
+			continue
+		}
+		if maxItems > 0 && len(keys) >= maxItems {
+			truncated = true
+			break
+		}
+		keys = append(keys, slashRel)
+	}
+	return keys, truncated, nil
+}
+
+// DeleteKeys implements imagor.StorageBatchDeleter. Deletes storage-normalized
+// keys returned by List without following symlinks and confined strictly within BaseDir.
+func (s *FileStorage) DeleteKeys(ctx context.Context, keys []string) (absent map[string]bool, errs map[string]error) {
+	absent = make(map[string]bool)
+	errs = make(map[string]error)
+	cleanBase := filepath.Clean(s.BaseDir)
+	for _, key := range keys {
+		if err := ctx.Err(); err != nil {
+			errs[key] = err
+			continue
+		}
+		if key == "" || imagorpath.HasDotDot(key) {
+			errs[key] = imagor.ErrInvalid
+			continue
+		}
+		full, ok := confineJoin(cleanBase, filepath.FromSlash(key))
+		if !ok || !withinBase(cleanBase, full) {
+			errs[key] = imagor.ErrInvalid
+			continue
+		}
+		dirExists, dirSafe, err := checkDirUnderBase(cleanBase, filepath.Dir(full))
+		if err != nil {
+			errs[key] = err
+			continue
+		}
+		if !dirExists {
+			absent[key] = true
+			continue
+		}
+		if !dirSafe {
+			errs[key] = imagor.ErrInvalid
+			continue
+		}
+		fi, err := os.Lstat(full)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				absent[key] = true
+			} else {
+				errs[key] = err
+			}
+			continue
+		}
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+			errs[key] = imagor.ErrInvalid
+			continue
+		}
+		if err := os.Remove(full); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				absent[key] = true
+			} else {
+				errs[key] = err
+			}
+		}
+	}
+	return absent, errs
+}
+
+func (s *FileStorage) isBlacklisted(p string) bool {
+	for _, blacklist := range s.Blacklists {
+		if blacklist.MatchString(p) {
+			return true
+		}
+	}
+	return false
+}
+
+// checkDirUnderBase checks that every path component strictly below cleanBase up
+// to dir exists as a real directory (not a symlink).
+func checkDirUnderBase(cleanBase, dir string) (exists bool, safe bool, err error) {
+	rel, err := filepath.Rel(cleanBase, dir)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false, false, imagor.ErrInvalid
+	}
+	if rel == "." {
+		fi, err := os.Stat(cleanBase)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return false, true, nil
+			}
+			return false, false, err
+		}
+		return true, fi.IsDir(), nil
+	}
+	cur := cleanBase
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		if part == "" || part == "." {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		fi, err := os.Lstat(cur)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return false, true, nil
+			}
+			return false, false, err
+		}
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+			return true, false, nil
+		}
+	}
+	return true, true, nil
+}

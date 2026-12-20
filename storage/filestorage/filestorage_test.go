@@ -406,3 +406,76 @@ func TestFileStorage_PutRejectsShortBody(t *testing.T) {
 	assert.True(t, errors.Is(statErr, fs.ErrNotExist), "a short body must not reach the target")
 	assertNoTempFiles(t, dir)
 }
+
+func TestFileStorage_ListAndDeleteKeys(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "secret.jpg")
+	require.NoError(t, os.WriteFile(outsideFile, []byte("secret"), 0o600))
+
+	s := New(dir)
+	require.NoError(t, s.Put(ctx, "a/b/foo.0123456789abcdef0123_200x100.webp", imagor.NewBlobFromBytes([]byte("v1"))))
+	require.NoError(t, s.Put(ctx, "a/b/foo.fedcba9876543210abcd.json", imagor.NewBlobFromBytes([]byte("meta"))))
+	require.NoError(t, s.Put(ctx, "a/b/foo.jpg.bak", imagor.NewBlobFromBytes([]byte("bak"))))
+	require.NoError(t, s.Put(ctx, "a/b/foo_bar.0123456789abcdef0123.jpg", imagor.NewBlobFromBytes([]byte("other"))))
+
+	// Symlink file matching the prefix must be ignored by List and refused by DeleteKeys.
+	symFile := filepath.Join(dir, "a", "b", "foo.aaaaaaaaaaaaaaaaaaaa.jpg")
+	require.NoError(t, os.Symlink(outsideFile, symFile))
+
+	// Symlink directory inside BaseDir must not be followed by List.
+	symDir := filepath.Join(dir, "symdir")
+	require.NoError(t, os.Symlink(outsideDir, symDir))
+
+	norm, ok := s.NormalizeKey("a/b/foo.")
+	require.True(t, ok)
+	assert.Equal(t, "a/b/foo.", norm)
+
+	keys, truncated, err := s.List(ctx, "a/b/foo.", 100)
+	require.NoError(t, err)
+	assert.False(t, truncated)
+	assert.Equal(t, []string{
+		"a/b/foo.0123456789abcdef0123_200x100.webp",
+		"a/b/foo.fedcba9876543210abcd.json",
+		"a/b/foo.jpg.bak",
+	}, keys)
+
+	// Truncation at maxItems
+	keysCap, truncatedCap, err := s.List(ctx, "a/b/foo.", 2)
+	require.NoError(t, err)
+	assert.True(t, truncatedCap)
+	assert.Len(t, keysCap, 2)
+
+	// Symlinked directory returns empty without error and never exposes outside files.
+	symKeys, symTrunc, err := s.List(ctx, "symdir/secret.", 100)
+	require.NoError(t, err)
+	assert.False(t, symTrunc)
+	assert.Empty(t, symKeys)
+
+	// Non-existent parent directory returns empty without error.
+	missingKeys, missingTrunc, err := s.List(ctx, "nope/foo.", 100)
+	require.NoError(t, err)
+	assert.False(t, missingTrunc)
+	assert.Empty(t, missingKeys)
+
+	// DeleteKeys removes regular files, marks missing as absent, refuses symlinks and traversal.
+	absent, errs := s.DeleteKeys(ctx, []string{
+		"a/b/foo.0123456789abcdef0123_200x100.webp",
+		"a/b/foo.missing",
+		"a/b/foo.aaaaaaaaaaaaaaaaaaaa.jpg",
+		"../outside.jpg",
+	})
+	assert.True(t, absent["a/b/foo.missing"])
+	assert.ErrorIs(t, errs["a/b/foo.aaaaaaaaaaaaaaaaaaaa.jpg"], imagor.ErrInvalid)
+	assert.ErrorIs(t, errs["../outside.jpg"], imagor.ErrInvalid)
+	assert.NotContains(t, errs, "a/b/foo.0123456789abcdef0123_200x100.webp")
+
+	_, err = os.Stat(filepath.Join(dir, "a", "b", "foo.0123456789abcdef0123_200x100.webp"))
+	assert.True(t, errors.Is(err, os.ErrNotExist))
+	// Outside file and symlink must still be untouched.
+	_, err = os.Stat(outsideFile)
+	assert.NoError(t, err)
+	_, err = os.Lstat(symFile)
+	assert.NoError(t, err)
+}

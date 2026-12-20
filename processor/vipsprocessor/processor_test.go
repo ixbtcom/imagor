@@ -1235,6 +1235,11 @@ func TestProcessor(t *testing.T) {
 		buf, err := result2.ReadAll()
 		require.NoError(t, err)
 		require.NotEmpty(t, buf)
+
+		// DeleteFromCache should evict the entry so subsequent LoadFromCache misses.
+		proc.DeleteFromCache("gopher-front.png")
+		_, ok = proc.LoadFromCache("gopher-front.png", 100, 100)
+		assert.False(t, ok, "cache entry should be evicted after DeleteFromCache")
 	})
 
 	t.Run("image cache — LoadFromCache miss on unknown size", func(t *testing.T) {
