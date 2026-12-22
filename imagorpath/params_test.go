@@ -811,3 +811,72 @@ func TestHasCacheBypass(t *testing.T) {
 		})
 	}
 }
+
+func TestParsePreservesPlusAndDistinctKeys(t *testing.T) {
+	signer := NewDefaultSigner("1234")
+	cases := []struct {
+		name      string
+		uri       string
+		wantImage string
+	}{
+		{
+			name:      "literal plus in ixbt news filename",
+			uri:       "unsafe/fit-in/300x/https://www.ixbt.com/img/n1/news/2022/7/4/DSC_0057+HERO_large.png",
+			wantImage: "https://www.ixbt.com/img/n1/news/2022/7/4/DSC_0057+HERO_large.png",
+		},
+		{
+			name:      "percent-encoded plus",
+			uri:       "unsafe/fit-in/300x/https://www.ixbt.com/img/n1/news/2022/7/4/DSC_0057%2BHERO_large.png",
+			wantImage: "https://www.ixbt.com/img/n1/news/2022/7/4/DSC_0057+HERO_large.png",
+		},
+		{
+			name:      "double-encoded plus decodes once",
+			uri:       "unsafe/fit-in/300x/https://www.ixbt.com/img/n1/news/2022/7/4/DSC_0057%252BHERO_large.png",
+			wantImage: "https://www.ixbt.com/img/n1/news/2022/7/4/DSC_0057%2BHERO_large.png",
+		},
+		{
+			name:      "literal plus before hyphen",
+			uri:       "unsafe/fit-in/300x/https://www.ixbt.com/short/images/2013/May/tianhe-h920+-rear.jpeg",
+			wantImage: "https://www.ixbt.com/short/images/2013/May/tianhe-h920+-rear.jpeg",
+		},
+		{
+			name:      "encoded space stays space",
+			uri:       "unsafe/fit-in/300x/https://www.ixbt.com/img/DSC_0057%20HERO_large.png",
+			wantImage: "https://www.ixbt.com/img/DSC_0057 HERO_large.png",
+		},
+		{
+			name:      "parentheses and literal plus",
+			uri:       "unsafe/fit-in/300x/https://www.ixbt.com/img/photo%281%29+v2.jpg",
+			wantImage: "https://www.ixbt.com/img/photo(1)+v2.jpg",
+		},
+		{
+			name:      "cyrillic and literal plus",
+			uri:       "unsafe/fit-in/300x/https://www.ixbt.com/img/%D1%82%D0%B5%D1%81%D1%82+%D1%84%D0%B0%D0%B9%D0%BB.png",
+			wantImage: "https://www.ixbt.com/img/тест+файл.png",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := Parse(tc.uri)
+			assert.Equal(t, tc.wantImage, p.Image)
+		})
+	}
+
+	rawPath := "fit-in/300x/https://www.ixbt.com/img/n1/news/2022/7/4/DSC_0057+HERO_large.png"
+	signed := Parse(signer.Sign(rawPath) + "/" + rawPath)
+	assert.Equal(t, signer.Sign(signed.Path), signed.Hash)
+	assert.Equal(t, "https://www.ixbt.com/img/n1/news/2022/7/4/DSC_0057+HERO_large.png", signed.Image)
+
+	// Space and plus must produce distinct storage keys and result storage keys.
+	plusParams := Parse("unsafe/fit-in/300x/https://www.ixbt.com/img/a+b.png")
+	spaceParams := Parse("unsafe/fit-in/300x/https://www.ixbt.com/img/a%20b.png")
+	for _, safe := range []SafeChars{NewSafeChars(""), NewSafeChars("!\"()*"), NewNoopSafeChars()} {
+		assert.NotEqual(t, Normalize(plusParams.Image, safe), Normalize(spaceParams.Image, safe))
+		assert.NotEqual(
+			t,
+			Normalize(SizeSuffixResultStorageHasher.HashResult(plusParams), safe),
+			Normalize(SizeSuffixResultStorageHasher.HashResult(spaceParams), safe),
+		)
+	}
+	assert.NotEqual(t, DigestStorageHasher.Hash(plusParams.Image), DigestStorageHasher.Hash(spaceParams.Image))
+}

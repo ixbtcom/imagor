@@ -398,6 +398,90 @@ func TestWithRetryQueryUnescape(t *testing.T) {
 	assert.Equal(t, "filters:fill(red)/gopher.png", w.Body.String())
 }
 
+func TestWithPathUnescapePreservesPlus(t *testing.T) {
+	var gotImage string
+	opts := WithOptions(
+		WithDebug(true),
+		WithLogger(zap.NewExample()),
+		WithLoaders(loaderFunc(func(r *http.Request, image string) (*Blob, error) {
+			gotImage = image
+			return NewBlobFromBytes([]byte(image)), nil
+		})),
+		WithProcessors(processorFunc(func(ctx context.Context, blob *Blob, p imagorpath.Params, load LoadFunc) (*Blob, error) {
+			return blob, nil
+		})),
+	)
+
+	app := New(opts, WithUnsafe(true))
+	for _, tc := range []struct {
+		name string
+		url  string
+		want string
+	}{
+		{
+			name: "literal plus",
+			url:  "https://example.com/unsafe/fit-in/300x/https://www.ixbt.com/img/n1/news/2022/7/4/DSC_0057+HERO_large.png",
+			want: "https://www.ixbt.com/img/n1/news/2022/7/4/DSC_0057+HERO_large.png",
+		},
+		{
+			name: "encoded plus",
+			url:  "https://example.com/unsafe/fit-in/300x/https://www.ixbt.com/img/n1/news/2022/7/4/DSC_0057%2BHERO_large.png",
+			want: "https://www.ixbt.com/img/n1/news/2022/7/4/DSC_0057+HERO_large.png",
+		},
+		{
+			name: "double encoded plus",
+			url:  "https://example.com/unsafe/fit-in/300x/https://www.ixbt.com/img/n1/news/2022/7/4/DSC_0057%252BHERO_large.png",
+			want: "https://www.ixbt.com/img/n1/news/2022/7/4/DSC_0057%2BHERO_large.png",
+		},
+		{
+			name: "encoded space",
+			url:  "https://example.com/unsafe/fit-in/300x/https://www.ixbt.com/img/n1/news/2022/7/4/DSC_0057%20HERO_large.png",
+			want: "https://www.ixbt.com/img/n1/news/2022/7/4/DSC_0057 HERO_large.png",
+		},
+		{
+			name: "parentheses and plus",
+			url:  "https://example.com/unsafe/fit-in/300x/https://www.ixbt.com/img/photo%281%29+v2.jpg",
+			want: "https://www.ixbt.com/img/photo(1)+v2.jpg",
+		},
+		{
+			name: "cyrillic and plus",
+			url:  "https://example.com/unsafe/fit-in/300x/https://www.ixbt.com/img/%D1%82%D0%B5%D1%81%D1%82+%D1%84%D0%B0%D0%B9%D0%BB.png",
+			want: "https://www.ixbt.com/img/тест+файл.png",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gotImage = ""
+			w := httptest.NewRecorder()
+			app.ServeHTTP(w, httptest.NewRequest(http.MethodGet, tc.url, nil))
+			assert.Equal(t, 200, w.Code)
+			assert.Equal(t, tc.want, gotImage)
+		})
+	}
+
+	signer := imagorpath.NewDefaultSigner("1234")
+	signedApp := New(opts, WithSigner(signer))
+	rawPath := "filters:fill(red)/a+b.png"
+	sig := signer.Sign(rawPath)
+	gotImage = ""
+	w := httptest.NewRecorder()
+	signedApp.ServeHTTP(w, httptest.NewRequest(
+		http.MethodGet, "https://example.com/"+sig+"/filters%3Afill%28red%29/a+b.png", nil))
+	assert.Equal(t, 200, w.Code)
+	assert.Equal(t, "a+b.png", gotImage)
+
+	directPath := "fit-in/300x/https://www.ixbt.com/img/n1/news/2022/7/4/DSC_0057+HERO_large.png"
+	gotImage = ""
+	w = httptest.NewRecorder()
+	signedApp.ServeHTTP(w, httptest.NewRequest(
+		http.MethodGet, "https://example.com/"+signer.Sign(directPath)+"/"+directPath, nil))
+	assert.Equal(t, 200, w.Code)
+	assert.Equal(t, "https://www.ixbt.com/img/n1/news/2022/7/4/DSC_0057+HERO_large.png", gotImage)
+
+	nested, ok := isNestedPath("path:300x0/a+b.png")
+	assert.True(t, ok)
+	assert.Equal(t, "300x0/a+b.png", nested)
+}
+
 func TestWithRaw(t *testing.T) {
 	app := New(
 		WithDebug(true),
