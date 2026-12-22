@@ -18,7 +18,7 @@ func (v *Processor) image(ctx context.Context, img *vips.Image, load imagor.Load
 		return
 	}
 	imagorPath := args[0]
-	if unescape, e := url.QueryUnescape(args[0]); e == nil {
+	if unescape, e := url.PathUnescape(args[0]); e == nil {
 		imagorPath = unescape
 	}
 	// Resolve f-token dimension placeholders (e.g. fxf, f-20xf-20) against the
@@ -70,7 +70,7 @@ func (v *Processor) watermark(ctx context.Context, img *vips.Image, load imagor.
 	}
 	image := args[0]
 
-	if unescape, e := url.QueryUnescape(args[0]); e == nil {
+	if unescape, e := url.PathUnescape(args[0]); e == nil {
 		image = unescape
 	}
 

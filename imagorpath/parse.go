@@ -160,7 +160,7 @@ func Apply(p Params, path string) Params {
 		filters, img := parseFilters(match[index])
 		p.Filters = append(p.Filters, filters...)
 		if img != "" {
-			if u, err := url.QueryUnescape(img); err == nil {
+			if u, err := url.PathUnescape(img); err == nil {
 				img = u
 			}
 

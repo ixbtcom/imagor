@@ -253,7 +253,7 @@ func (app *Imagor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	blob, err := checkBlob(app.Do(r, p))
 	if err == ErrInvalid || err == ErrSignatureMismatch {
-		if path2, e := url.QueryUnescape(path); e == nil {
+		if path2, e := url.PathUnescape(path); e == nil {
 			path = path2
 			p = imagorpath.Parse(path)
 			blob, err = checkBlob(app.Do(r, p))
@@ -1500,7 +1500,7 @@ func isNestedPath(image string) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	if unescaped, err := url.QueryUnescape(path); err == nil {
+	if unescaped, err := url.PathUnescape(path); err == nil {
 		path = unescaped
 	}
 	return path, path != ""
