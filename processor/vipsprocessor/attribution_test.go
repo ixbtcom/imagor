@@ -949,8 +949,70 @@ func TestKeepAttributionCorruptAndHuge(t *testing.T) {
 		assert.Empty(t, iptcInfo.Credit)
 		assert.Empty(t, iptcInfo.Copyright)
 
-		badEXIF := parseXmpAttribution([]byte("not xml at all"))
-		assert.Empty(t, badEXIF.Authors)
+		artist, copyright = parseExifAttribution([]byte("not exif at all"))
+		assert.Empty(t, artist)
+		assert.Empty(t, copyright)
+	})
+}
+
+func TestAttributionLimitsAuthors(t *testing.T) {
+	var xmp strings.Builder
+	xmp.WriteString(`<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="` + rdfNS +
+		`"><rdf:Description rdf:about="" xmlns:dc="` + xmpNS + `"><dc:creator><rdf:Seq>`)
+	for i := 0; i < 100; i++ {
+		fmt.Fprintf(&xmp, "<rdf:li>Author %d</rdf:li>", i)
+	}
+	xmp.WriteString(`</rdf:Seq></dc:creator></rdf:Description></rdf:RDF></x:xmpmeta>`)
+	assert.Len(t, parseXmpAttribution([]byte(xmp.String())).Authors, maxAttributionAuthors)
+
+	authors := make([]string, 100)
+	for i := range authors {
+		authors[i] = fmt.Sprintf("Author %d", i)
+	}
+	iptc := buildAttributionIptc(attribution{Authors: authors})
+	assert.Len(t, parseIptcAttribution(iptc).Authors, maxAttributionAuthors)
+	assert.Len(t, appendUniqueAttribution(nil, authors...), maxAttributionAuthors)
+}
+
+func TestStripExifRemovesLegacyMetadataFields(t *testing.T) {
+	load := func(path string) *vips.Image {
+		img, err := vips.NewImageFromFile(path, nil)
+		require.NoError(t, err)
+		return img
+	}
+
+	t.Run("stripExif", func(t *testing.T) {
+		img := load(attributionFixturePath("full.jpg"))
+		defer img.Close()
+		img.SetBlob("ipct-data", []byte("legacy IPTC"))
+		img.SetBlob("xml", []byte("legacy XML"))
+		_, err := stripExif(context.Background(), img, nil)
+		require.NoError(t, err)
+		assert.False(t, img.HasField("ipct-data"))
+		assert.False(t, img.HasField("xml"))
+	})
+
+	t.Run("stripExifKeepingGainmap", func(t *testing.T) {
+		if !vips.HasOperation("uhdrload") {
+			t.Skip("libvips is built without libultrahdr")
+		}
+		img := load(filepath.Join(testDataDir, "ultra-hdr.jpg"))
+		defer img.Close()
+		img.SetBlob("ipct-data", []byte("legacy IPTC"))
+		img.SetBlob("xml", []byte("legacy XML"))
+		require.NoError(t, stripExifKeepingGainmap(img))
+		assert.False(t, img.HasField("ipct-data"))
+		assert.False(t, img.HasField("xml"))
+	})
+
+	t.Run("removeAttributionFields", func(t *testing.T) {
+		img := load(attributionFixturePath("full.jpg"))
+		defer img.Close()
+		img.SetBlob("ipct-data", []byte("legacy IPTC"))
+		img.SetBlob("xml", []byte("legacy XML"))
+		removeAttributionFields(img)
+		assert.False(t, img.HasField("ipct-data"))
+		assert.False(t, img.HasField("xml"))
 	})
 }
 

@@ -96,11 +96,13 @@ func extractAttribution(img *vips.Image) attribution {
 }
 
 func splitExifAuthors(value string) []string {
-	parts := strings.Split(value, ";")
-	out := make([]string, 0, len(parts))
-	for _, part := range parts {
+	out := make([]string, 0, maxAttributionAuthors)
+	for _, part := range strings.Split(value, ";") {
 		if part = strings.TrimSpace(part); part != "" {
 			out = append(out, part)
+		}
+		if len(out) == maxAttributionAuthors {
+			break
 		}
 	}
 	return out
@@ -108,6 +110,9 @@ func splitExifAuthors(value string) []string {
 
 func appendUniqueAttribution(dst []string, values ...string) []string {
 	for _, value := range values {
+		if len(dst) >= maxAttributionAuthors {
+			break
+		}
 		value = limitAttributionText(value)
 		if value == "" {
 			continue
@@ -307,7 +312,7 @@ func parseIptcAttribution(raw []byte) attribution {
 		i = next + n
 		switch {
 		case record == 2 && dataset == iptcTagByLine:
-			if value != "" {
+			if value != "" && len(out.Authors) < maxAttributionAuthors {
 				out.Authors = append(out.Authors, value)
 			}
 		case record == 2 && dataset == iptcTagCredit:
@@ -426,11 +431,11 @@ func parseXmpAttribution(raw []byte) attribution {
 		case "authors":
 			if len(listItems) > 0 {
 				for _, item := range listItems {
-					if item.text != "" {
+					if item.text != "" && len(out.Authors) < maxAttributionAuthors {
 						out.Authors = append(out.Authors, item.text)
 					}
 				}
-			} else if value := strings.TrimSpace(directText.String()); value != "" {
+			} else if value := strings.TrimSpace(directText.String()); value != "" && len(out.Authors) < maxAttributionAuthors {
 				out.Authors = append(out.Authors, value)
 			}
 		case "rights":
@@ -468,7 +473,9 @@ func parseXmpAttribution(raw []byte) attribution {
 					for _, attr := range v.Attr {
 						switch {
 						case attr.Name.Space == dcNamespace && attr.Name.Local == "creator":
-							attrAuthors = append(attrAuthors, attr.Value)
+							if len(attrAuthors) < maxAttributionAuthors {
+								attrAuthors = append(attrAuthors, attr.Value)
+							}
 						case attr.Name.Space == dcNamespace && attr.Name.Local == "rights":
 							if attrRights == "" {
 								attrRights = attr.Value
@@ -573,6 +580,9 @@ func removeAttributionFields(img *vips.Image) {
 			img.RemoveField(field)
 		}
 	}
+	// A lazy loader exposes the legacy misspelt field outside GetFields; the
+	// first removal can reveal it, so remove it once more.
+	img.RemoveField("ipct-data")
 }
 
 // applyAttributionMetadata replaces the image's metadata with the whitelist
