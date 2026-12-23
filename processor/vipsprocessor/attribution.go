@@ -241,19 +241,18 @@ func parseExifAttribution(raw []byte) (artist, copyright string) {
 		if n <= 0 {
 			continue
 		}
-		readLen := n
-		if readLen > maxAttributionFieldBytes+1 {
-			readLen = maxAttributionFieldBytes + 1
-		}
 		var value []byte
 		if n <= 4 {
 			value = raw[p+8 : p+8+n]
 		} else {
 			valueOffset := int(bo.Uint32(raw[p+8 : p+12]))
-			if valueOffset < 0 || valueOffset > len(raw) || readLen > len(raw)-valueOffset {
+			if valueOffset < 0 || valueOffset > len(raw) || n > len(raw)-valueOffset {
 				continue
 			}
-			value = raw[valueOffset : valueOffset+readLen]
+			// Decode the whole bounded block before limiting the text:
+			// truncating bytes first could split a UTF-8 rune and make the
+			// decoder fall back to Latin-1.
+			value = raw[valueOffset : valueOffset+n]
 		}
 		text := exifStringValue(value)
 		if tag == exifTagArtist {

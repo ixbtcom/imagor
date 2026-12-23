@@ -955,6 +955,31 @@ func TestKeepAttributionCorruptAndHuge(t *testing.T) {
 	})
 }
 
+func testExifASCIITIFF(tag uint16, value string) []byte {
+	data := append([]byte(value), 0)
+	offset := 8 + 2 + 12 + 4
+	out := make([]byte, 0, offset+len(data))
+	out = append(out, 'I', 'I')
+	out = binary.LittleEndian.AppendUint16(out, 42)
+	out = binary.LittleEndian.AppendUint32(out, 8)
+	out = binary.LittleEndian.AppendUint16(out, 1)
+	out = binary.LittleEndian.AppendUint16(out, tag)
+	out = binary.LittleEndian.AppendUint16(out, 2) // ASCII
+	out = binary.LittleEndian.AppendUint32(out, uint32(len(data)))
+	out = binary.LittleEndian.AppendUint32(out, uint32(offset))
+	out = binary.LittleEndian.AppendUint32(out, 0)
+	return append(out, data...)
+}
+
+func TestParseExifAttributionDoesNotSplitUTF8(t *testing.T) {
+	long := strings.Repeat("ю", 600) // 1200 bytes: longer than maxAttributionFieldBytes
+	artist, copyright := parseExifAttribution(testExifASCIITIFF(exifTagArtist, long))
+	assert.Empty(t, copyright)
+	assert.Equal(t, long, artist)
+	assert.True(t, utf8.ValidString(artist))
+	assert.LessOrEqual(t, len(limitAttributionText(artist)), maxAttributionFieldBytes)
+}
+
 func TestAttributionLimitsAuthors(t *testing.T) {
 	var xmp strings.Builder
 	xmp.WriteString(`<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="` + rdfNS +
