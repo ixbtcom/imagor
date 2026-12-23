@@ -167,6 +167,7 @@ func stripExifKeepingGainmap(img *vips.Image) error {
 		if strings.HasPrefix(field, "exif") ||
 			strings.HasPrefix(field, "iptc") ||
 			strings.HasPrefix(field, "xmp") ||
+			field == "ipct-data" ||
 			field == "xml" {
 			img.RemoveField(field)
 		}

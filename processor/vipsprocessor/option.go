@@ -83,6 +83,17 @@ func WithStripMetadata(enabled bool) Option {
 	}
 }
 
+// WithKeepAttribution keeps only attribution metadata while stripping the
+// rest: EXIF Artist and Copyright, IPTC By-line, Credit and Copyright Notice,
+// and XMP dc:creator, dc:rights and photoshop:Credit. Enabling it implies
+// stripping all other metadata. An explicit strip_metadata() or strip_exif()
+// filter in the URL still removes the attribution too.
+func WithKeepAttribution(enabled bool) Option {
+	return func(v *Processor) {
+		v.KeepAttribution = enabled
+	}
+}
+
 // WithStripColorProfile strips embedded ICC color profiles from output images.
 func WithStripColorProfile(enabled bool) Option {
 	return func(v *Processor) {

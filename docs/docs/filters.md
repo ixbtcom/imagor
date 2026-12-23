@@ -409,7 +409,9 @@ This filter is a no-op for animated images.
 
 ### `strip_exif()`
 
-Removes Exif metadata from the resulting image.
+Removes Exif metadata from the resulting image. When `VIPS_KEEP_ATTRIBUTION` is enabled, this
+explicit filter also removes the author and rights fields that the setting would otherwise
+keep.
 
 ---
 

@@ -1,0 +1,978 @@
+package vipsprocessor
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/xml"
+	"fmt"
+	"io"
+	"path/filepath"
+	"strings"
+	"testing"
+	"unicode/utf8"
+
+	"github.com/cshum/imagor"
+	"github.com/cshum/imagor/imagorpath"
+	vips "github.com/cshum/vipsgen/v2/vips818"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// The attribution fixtures are synthetic images generated for these tests. They
+// carry allowed credit fields together with fields that must never reach the
+// output: GPS, serial numbers, EXIF thumbnails, MakerNote and extra XMP/IPTC
+// properties.
+
+const (
+	xmpNS  = "http://purl.org/dc/elements/1.1/"
+	rdfNS  = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+	psNS   = "http://ns.adobe.com/photoshop/1.0/"
+	xmlNS  = "http://www.w3.org/XML/1998/namespace"
+	exifNS = "http://ns.adobe.com/exif/1.0/"
+)
+
+type wantAttribution struct {
+	authors   []string
+	credit    string
+	copyright string
+}
+
+var (
+	wantFull = wantAttribution{
+		authors:   []string{"Synthetic Author", "Second Author"},
+		credit:    "Synthetic Credit",
+		copyright: "(c) 2026 Synthetic Press",
+	}
+	wantCyrillic = wantAttribution{
+		authors:   []string{"Иван Автор", "Мария & <Соавтор>"},
+		credit:    "Отдел «Медиа» & <тест>",
+		copyright: "© 2026 Издание & Ко <права>",
+	}
+)
+
+func attributionFixturePath(name string) string {
+	return filepath.Join(testDataDir, "attribution", name)
+}
+
+func renderAttributionFixture(t *testing.T, opts []Option, fixture, path string) []byte {
+	t.Helper()
+	v := NewProcessor(opts...)
+	params := imagorpath.Parse("/unsafe/" + path)
+	blob := imagor.NewBlobFromFile(attributionFixturePath(fixture))
+	out, err := v.Process(context.Background(), blob, params, nil)
+	require.NoError(t, err)
+	data, err := out.ReadAll()
+	require.NoError(t, err)
+	return data
+}
+
+func keepAttributionOptions() []Option {
+	return []Option{WithStripMetadata(true), WithKeepAttribution(true)}
+}
+
+func testPath(format, fixture string) string {
+	if format == "" {
+		return "fit-in/100x100/" + fixture
+	}
+	return "fit-in/100x100/filters:format(" + format + ")/" + fixture
+}
+
+// --- independent test-side metadata parsers --------------------------------
+
+type testJPEGMeta struct {
+	exifPayload  []byte
+	xmpPayload   []byte
+	iptcPayloads [][]byte
+	exifCount    int
+	xmpCount     int
+	iptcCount    int
+	hasICC       bool
+}
+
+func collectTestJPEG(t *testing.T, data []byte) testJPEGMeta {
+	t.Helper()
+	require.GreaterOrEqual(t, len(data), 4, "JPEG is too short")
+	require.Equal(t, []byte{0xFF, 0xD8}, data[:2], "JPEG must start with SOI")
+	var out testJPEGMeta
+	i := 2
+	for i < len(data) {
+		require.Equal(t, byte(0xFF), data[i], "expected JPEG marker at offset %d", i)
+		for i < len(data) && data[i] == 0xFF {
+			i++
+		}
+		require.Less(t, i, len(data), "truncated JPEG marker")
+		marker := data[i]
+		i++
+		if marker == 0xD9 || marker == 0xDA {
+			break
+		}
+		if marker == 0x01 || (marker >= 0xD0 && marker <= 0xD8) {
+			continue
+		}
+		require.LessOrEqual(t, i+2, len(data), "truncated JPEG segment header")
+		length := int(binary.BigEndian.Uint16(data[i : i+2]))
+		require.GreaterOrEqual(t, length, 2)
+		require.LessOrEqual(t, i+length, len(data), "truncated JPEG segment")
+		payload := data[i+2 : i+length]
+		i += length
+		switch marker {
+		case 0xE1:
+			if bytes.HasPrefix(payload, []byte("Exif\x00\x00")) {
+				out.exifCount++
+				if out.exifPayload == nil {
+					out.exifPayload = bytes.TrimPrefix(payload, []byte("Exif\x00\x00"))
+				}
+			} else if bytes.HasPrefix(payload, []byte("http://ns.adobe.com/xap/1.0/\x00")) {
+				out.xmpCount++
+				if out.xmpPayload == nil {
+					out.xmpPayload = bytes.TrimPrefix(payload, []byte("http://ns.adobe.com/xap/1.0/\x00"))
+				}
+			}
+		case 0xE2:
+			if bytes.HasPrefix(payload, []byte("ICC_PROFILE\x00")) {
+				out.hasICC = true
+			}
+		case 0xED:
+			if bytes.HasPrefix(payload, []byte("Photoshop 3.0\x00")) {
+				out.iptcCount++
+				out.iptcPayloads = append(out.iptcPayloads, payload)
+			}
+		}
+	}
+	return out
+}
+
+type testWebPMeta struct {
+	exifPayload []byte
+	xmpPayload  []byte
+	hasICC      bool
+	chunks      []string
+}
+
+func collectTestWebP(t *testing.T, data []byte) testWebPMeta {
+	t.Helper()
+	require.GreaterOrEqual(t, len(data), 12, "WebP is too short")
+	require.Equal(t, "RIFF", string(data[:4]))
+	require.Equal(t, "WEBP", string(data[8:12]))
+	var out testWebPMeta
+	i := 12
+	for i+8 <= len(data) {
+		fourcc := string(data[i : i+4])
+		size := int(binary.LittleEndian.Uint32(data[i+4 : i+8]))
+		i += 8
+		require.LessOrEqual(t, i+size, len(data), "truncated WebP chunk %s", fourcc)
+		payload := data[i : i+size]
+		i += size
+		if size%2 == 1 {
+			i++
+		}
+		out.chunks = append(out.chunks, fourcc)
+		switch fourcc {
+		case "EXIF":
+			out.exifPayload = payload
+		case "XMP ":
+			out.xmpPayload = payload
+		case "ICCP":
+			out.hasICC = true
+		}
+	}
+	return out
+}
+
+type testExifEntry struct {
+	typ   uint16
+	count uint32
+	raw   []byte
+}
+
+type testExifInfo struct {
+	ifd0        map[uint16]testExifEntry
+	exifIFD     map[uint16]testExifEntry
+	orientation int
+	artist      string
+	copyright   string
+	hasGPS      bool
+	hasThumb    bool
+	forbidden   []string
+}
+
+var allowedIFD0Tags = map[uint16]bool{
+	0x0112: true, // Orientation (allowed only as 1, checked separately)
+	0x011A: true, // XResolution
+	0x011B: true, // YResolution
+	0x0128: true, // ResolutionUnit
+	0x013B: true, // Artist
+	0x0213: true, // YCbCrPositioning
+	0x8298: true, // Copyright
+	0x8769: true, // Exif IFD pointer
+	0x8825: true, // GPS IFD pointer
+}
+
+var allowedExifIFDTags = map[uint16]bool{
+	0x9000: true, // ExifVersion
+	0x9101: true, // ComponentsConfiguration
+	0xA000: true, // FlashpixVersion
+	0xA001: true, // ColorSpace
+	0xA002: true, // PixelXDimension
+	0xA003: true, // PixelYDimension
+}
+
+func testTypeSize(typ uint16) (int, bool) {
+	switch typ {
+	case 1, 2, 6, 7:
+		return 1, true
+	case 3, 8:
+		return 2, true
+	case 4, 9:
+		return 4, true
+	case 5, 10:
+		return 8, true
+	}
+	return 0, false
+}
+
+func parseTestTIFF(t *testing.T, raw []byte) testExifInfo {
+	t.Helper()
+	data := bytes.TrimPrefix(raw, []byte("Exif\x00\x00"))
+	require.GreaterOrEqual(t, len(data), 8, "EXIF block is too short")
+	var bo binary.ByteOrder
+	switch string(data[:2]) {
+	case "II":
+		bo = binary.LittleEndian
+	case "MM":
+		bo = binary.BigEndian
+	default:
+		t.Fatalf("unknown EXIF byte order %q", data[:2])
+	}
+	require.Equal(t, uint16(42), bo.Uint16(data[2:4]), "EXIF TIFF magic")
+	ifd0Offset := int(bo.Uint32(data[4:8]))
+	require.GreaterOrEqual(t, ifd0Offset, 8)
+	require.LessOrEqual(t, ifd0Offset+2, len(data))
+
+	readIFD := func(offset int) (map[uint16]testExifEntry, int) {
+		require.GreaterOrEqual(t, offset, 8)
+		require.LessOrEqual(t, offset+2, len(data), "IFD offset out of range")
+		n := int(bo.Uint16(data[offset : offset+2]))
+		require.LessOrEqual(t, offset+2+n*12+4, len(data), "IFD entries out of range")
+		entries := make(map[uint16]testExifEntry, n)
+		for i := range n {
+			p := offset + 2 + i*12
+			tag := bo.Uint16(data[p : p+2])
+			typ := bo.Uint16(data[p+2 : p+4])
+			count := bo.Uint32(data[p+4 : p+8])
+			size, ok := testTypeSize(typ)
+			require.True(t, ok, "unknown TIFF type %d", typ)
+			total := int(count) * size
+			require.GreaterOrEqual(t, total, 0)
+			var rawVal []byte
+			if total <= 4 {
+				rawVal = append([]byte(nil), data[p+8:p+8+total]...)
+			} else {
+				off := int(bo.Uint32(data[p+8 : p+12]))
+				require.GreaterOrEqual(t, off, 0)
+				require.LessOrEqual(t, off+total, len(data), "TIFF value out of range")
+				rawVal = append([]byte(nil), data[off:off+total]...)
+			}
+			entries[tag] = testExifEntry{typ: typ, count: count, raw: rawVal}
+		}
+		next := int(bo.Uint32(data[offset+2+n*12 : offset+2+n*12+4]))
+		return entries, next
+	}
+	ascii := func(e testExifEntry) string {
+		if e.typ != 2 {
+			return ""
+		}
+		return string(bytes.TrimRight(e.raw, "\x00"))
+	}
+	info := testExifInfo{ifd0: map[uint16]testExifEntry{}, exifIFD: map[uint16]testExifEntry{}}
+	var next int
+	info.ifd0, next = readIFD(ifd0Offset)
+	for tag, e := range info.ifd0 {
+		if !allowedIFD0Tags[tag] {
+			info.forbidden = append(info.forbidden, fmt.Sprintf("IFD0 tag 0x%04X", tag))
+		}
+		switch tag {
+		case 0x0112:
+			require.Equal(t, uint16(3), e.typ)
+			require.GreaterOrEqual(t, len(e.raw), 2)
+			info.orientation = int(bo.Uint16(e.raw[:2]))
+		case 0x013B:
+			info.artist = ascii(e)
+		case 0x8298:
+			info.copyright = ascii(e)
+		case 0x8769:
+			off := int(bo.Uint32(e.raw[:4]))
+			info.exifIFD, _ = readIFD(off)
+		case 0x8825:
+			info.hasGPS = true
+		}
+	}
+	if next != 0 {
+		info.hasThumb = true
+	}
+	for tag := range info.exifIFD {
+		if !allowedExifIFDTags[tag] {
+			info.forbidden = append(info.forbidden, fmt.Sprintf("ExifIFD tag 0x%04X", tag))
+		}
+	}
+	return info
+}
+
+type testXMLNode struct {
+	Name     xml.Name
+	Attrs    []xml.Attr
+	Text     string
+	Children []*testXMLNode
+}
+
+func parseTestXML(t *testing.T, data []byte) *testXMLNode {
+	t.Helper()
+	dec := xml.NewDecoder(bytes.NewReader(data))
+	dec.Strict = false
+	var root *testXMLNode
+	var stack []*testXMLNode
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			break
+		}
+		require.NoError(t, err, "XMP must be well-formed XML")
+		switch v := tok.(type) {
+		case xml.StartElement:
+			n := &testXMLNode{Name: v.Name, Attrs: append([]xml.Attr(nil), v.Attr...)}
+			if len(stack) == 0 {
+				require.Nil(t, root, "XMP must have a single root element")
+				root = n
+			} else {
+				parent := stack[len(stack)-1]
+				parent.Children = append(parent.Children, n)
+			}
+			stack = append(stack, n)
+		case xml.EndElement:
+			require.NotEmpty(t, stack, "unbalanced XMP XML")
+			stack = stack[:len(stack)-1]
+		case xml.CharData:
+			if len(stack) > 0 {
+				stack[len(stack)-1].Text += string(v)
+			}
+		}
+	}
+	require.NotNil(t, root, "XMP root element missing")
+	require.Empty(t, stack, "unclosed XMP XML element")
+	return root
+}
+
+type testXMPInfo struct {
+	creators  []string
+	rights    string
+	credit    string
+	forbidden []string
+}
+
+func parseTestXMP(t *testing.T, data []byte) testXMPInfo {
+	t.Helper()
+	root := parseTestXML(t, data)
+	var info testXMPInfo
+	var walk func(n *testXMLNode, inDescription bool)
+	walk = func(n *testXMLNode, inDescription bool) {
+		switch n.Name.Space {
+		case "adobe:ns:meta/":
+			if n.Name.Local != "xmpmeta" {
+				info.forbidden = append(info.forbidden, "element "+n.Name.Local)
+			}
+		case rdfNS:
+			switch n.Name.Local {
+			case "RDF", "Description", "Seq", "Alt", "Bag", "li":
+			default:
+				info.forbidden = append(info.forbidden, "element rdf:"+n.Name.Local)
+			}
+		case xmpNS:
+			if n.Name.Local != "creator" && n.Name.Local != "rights" {
+				info.forbidden = append(info.forbidden, "element dc:"+n.Name.Local)
+			}
+		case psNS:
+			if n.Name.Local != "Credit" {
+				info.forbidden = append(info.forbidden, "element photoshop:"+n.Name.Local)
+			}
+		default:
+			info.forbidden = append(info.forbidden, "element "+n.Name.Space+":"+n.Name.Local)
+		}
+		isDescription := n.Name.Space == rdfNS && n.Name.Local == "Description"
+		for _, a := range n.Attrs {
+			if a.Name.Space == "xmlns" || a.Name.Local == "xmlns" || a.Name.Space == "http://www.w3.org/2000/xmlns/" {
+				continue
+			}
+			if isDescription && a.Name.Space == rdfNS && a.Name.Local == "about" {
+				continue
+			}
+			if n.Name.Space == rdfNS && n.Name.Local == "li" && a.Name.Local == "lang" &&
+				(a.Name.Space == "xml" || a.Name.Space == xmlNS) {
+				continue
+			}
+			info.forbidden = append(info.forbidden, fmt.Sprintf("attribute %s:%s on %s", a.Name.Space, a.Name.Local, n.Name.Local))
+		}
+		if isDescription {
+			for _, a := range n.Attrs {
+				switch {
+				case a.Name.Space == xmpNS && a.Name.Local == "creator":
+					info.creators = append(info.creators, strings.TrimSpace(a.Value))
+				case a.Name.Space == xmpNS && a.Name.Local == "rights":
+					info.rights = strings.TrimSpace(a.Value)
+				case a.Name.Space == psNS && a.Name.Local == "Credit":
+					info.credit = strings.TrimSpace(a.Value)
+				case a.Name.Space == exifNS:
+					info.forbidden = append(info.forbidden, "attribute exif:"+a.Name.Local)
+				}
+			}
+		}
+		switch {
+		case n.Name.Space == xmpNS && n.Name.Local == "creator":
+			var lis []string
+			var collectLi func(child *testXMLNode)
+			collectLi = func(child *testXMLNode) {
+				if child.Name.Space == rdfNS && child.Name.Local == "li" {
+					lis = append(lis, strings.TrimSpace(child.Text))
+					for _, sub := range child.Children {
+						collectLi(sub)
+					}
+					return
+				}
+				for _, sub := range child.Children {
+					collectLi(sub)
+				}
+			}
+			for _, child := range n.Children {
+				collectLi(child)
+			}
+			if len(lis) > 0 {
+				info.creators = append(info.creators, lis...)
+			} else if v := strings.TrimSpace(n.Text); v != "" {
+				info.creators = append(info.creators, v)
+			}
+		case n.Name.Space == xmpNS && n.Name.Local == "rights":
+			var alt []struct {
+				lang string
+				text string
+			}
+			var collect func(child *testXMLNode)
+			collect = func(child *testXMLNode) {
+				if child.Name.Space == rdfNS && child.Name.Local == "li" {
+					lang := ""
+					for _, a := range child.Attrs {
+						if a.Name.Local == "lang" {
+							lang = a.Value
+						}
+					}
+					alt = append(alt, struct {
+						lang string
+						text string
+					}{lang, strings.TrimSpace(child.Text)})
+					return
+				}
+				for _, sub := range child.Children {
+					collect(sub)
+				}
+			}
+			for _, child := range n.Children {
+				collect(child)
+			}
+			if len(alt) > 0 {
+				info.rights = alt[0].text
+				for _, item := range alt {
+					if strings.EqualFold(item.lang, "x-default") {
+						info.rights = item.text
+						break
+					}
+				}
+			} else if v := strings.TrimSpace(n.Text); v != "" {
+				info.rights = v
+			}
+		case n.Name.Space == psNS && n.Name.Local == "Credit":
+			info.credit = strings.TrimSpace(n.Text)
+		}
+		for _, child := range n.Children {
+			walk(child, isDescription)
+		}
+	}
+	walk(root, false)
+	return info
+}
+
+type testIPTCInfo struct {
+	byLines   []string
+	credit    string
+	copyright string
+	forbidden []string
+}
+
+func parseTestIPTC(t *testing.T, payload []byte) testIPTCInfo {
+	t.Helper()
+	require.True(t, bytes.HasPrefix(payload, []byte("Photoshop 3.0\x00")), "APP13 must start with Photoshop IRB")
+	p := payload[len("Photoshop 3.0\x00"):]
+	var iim []byte
+	for len(p) > 0 {
+		require.GreaterOrEqual(t, len(p), 12, "truncated IRB header")
+		require.Equal(t, "8BIM", string(p[:4]), "IRB signature")
+		id := binary.BigEndian.Uint16(p[4:6])
+		p = p[6:]
+		nameLen := int(p[0])
+		nameBytes := nameLen
+		if (1+nameLen)%2 == 1 {
+			nameBytes++
+		}
+		require.GreaterOrEqual(t, len(p), 1+nameBytes+4, "truncated IRB name")
+		p = p[1+nameBytes:]
+		size := int(binary.BigEndian.Uint32(p[:4]))
+		p = p[4:]
+		require.GreaterOrEqual(t, len(p), size, "truncated IRB data")
+		block := p[:size]
+		p = p[size:]
+		if size%2 == 1 {
+			p = p[1:]
+		}
+		if id == 0x0404 {
+			iim = block
+		}
+	}
+	require.NotEmpty(t, iim, "APP13 carries no IPTC-NAA resource")
+	var info testIPTCInfo
+	i := 0
+	for i < len(iim) {
+		require.LessOrEqual(t, i+5, len(iim), "truncated IPTC dataset")
+		require.Equal(t, byte(0x1C), iim[i], "IPTC dataset marker")
+		rec, ds := iim[i+1], iim[i+2]
+		i += 3
+		var size int
+		if iim[i]&0x80 != 0 {
+			nLen := int(iim[i] & 0x7F)
+			require.GreaterOrEqual(t, nLen, 1)
+			require.LessOrEqual(t, nLen, 4)
+			i++
+			require.LessOrEqual(t, i+nLen, len(iim), "truncated extended IPTC length")
+			for j := range nLen {
+				size = size<<8 | int(iim[i+j])
+			}
+			i += nLen
+		} else {
+			size = int(binary.BigEndian.Uint16(iim[i : i+2]))
+			i += 2
+		}
+		require.GreaterOrEqual(t, size, 0)
+		require.LessOrEqual(t, i+size, len(iim), "truncated IPTC value")
+		val := string(iim[i : i+size])
+		i += size
+		switch [2]byte{rec, ds} {
+		case [2]byte{1, 90}:
+			if val != "\x1b%G" {
+				info.forbidden = append(info.forbidden, fmt.Sprintf("unexpected charset %q", val))
+			}
+		case [2]byte{2, 80}:
+			info.byLines = append(info.byLines, val)
+		case [2]byte{2, 110}:
+			info.credit = val
+		case [2]byte{2, 116}:
+			info.copyright = val
+		default:
+			info.forbidden = append(info.forbidden, fmt.Sprintf("IPTC %d:%d", rec, ds))
+		}
+	}
+	return info
+}
+
+func assertNoForbiddenBytes(t *testing.T, data []byte) {
+	t.Helper()
+	for _, marker := range []string{
+		"SENSITIVE",
+		"SYNTHETIC-MAKERNOTE-PRIVATE",
+		"SERIAL-123456",
+		"Sensitive Tool",
+		"Sensitive Keyword",
+		"Sensitive City",
+		"Sensitive Object",
+		"Sensitive Caption",
+	} {
+		assert.False(t, bytes.Contains(data, []byte(marker)), "output leaked %q", marker)
+	}
+}
+
+func verifyAttributionOutput(t *testing.T, format string, data []byte, want wantAttribution) {
+	t.Helper()
+	assertNoForbiddenBytes(t, data)
+	checkExif := func(raw []byte) {
+		info := parseTestTIFF(t, raw)
+		assert.Empty(t, info.forbidden)
+		assert.True(t, info.orientation == 0 || info.orientation == 1,
+			"output orientation must not rotate again, got %d", info.orientation)
+		assert.False(t, info.hasGPS, "GPS IFD must be absent")
+		assert.False(t, info.hasThumb, "EXIF thumbnail must be absent")
+		assert.True(t, utf8.ValidString(info.artist))
+		assert.True(t, utf8.ValidString(info.copyright))
+		assert.LessOrEqual(t, len(info.artist), maxAttributionFieldBytes)
+		assert.LessOrEqual(t, len(info.copyright), maxAttributionFieldBytes)
+		assert.Equal(t, strings.Join(want.authors, "; "), info.artist)
+		assert.Equal(t, want.copyright, info.copyright)
+	}
+	checkXMP := func(raw []byte) {
+		info := parseTestXMP(t, raw)
+		assert.Empty(t, info.forbidden)
+		assert.Equal(t, want.authors, info.creators)
+		assert.Equal(t, want.rightsOrEmpty(), info.rights)
+		assert.Equal(t, want.credit, info.credit)
+		for _, v := range append(append([]string{}, info.creators...), info.rights, info.credit) {
+			assert.True(t, utf8.ValidString(v))
+			assert.LessOrEqual(t, len(v), maxAttributionFieldBytes)
+		}
+	}
+	switch format {
+	case "jpeg":
+		meta := collectTestJPEG(t, data)
+		assert.False(t, meta.hasICC, "ICC profile must be stripped")
+		require.Equal(t, 1, meta.exifCount, "one EXIF segment expected")
+		require.Equal(t, 1, meta.xmpCount, "one XMP segment expected")
+		require.Equal(t, 1, meta.iptcCount, "one IPTC segment expected")
+		checkExif(meta.exifPayload)
+		checkXMP(meta.xmpPayload)
+		iptc := parseTestIPTC(t, meta.iptcPayloads[0])
+		assert.Empty(t, iptc.forbidden)
+		assert.Equal(t, want.authors, iptc.byLines)
+		assert.Equal(t, want.credit, iptc.credit)
+		assert.Equal(t, want.copyright, iptc.copyright)
+		for _, v := range append(append([]string{}, iptc.byLines...), iptc.credit, iptc.copyright) {
+			assert.True(t, utf8.ValidString(v))
+			assert.LessOrEqual(t, len(v), maxAttributionFieldBytes)
+		}
+	case "webp":
+		meta := collectTestWebP(t, data)
+		assert.False(t, meta.hasICC, "ICC profile must be stripped")
+		require.NotNil(t, meta.exifPayload, "WebP EXIF chunk missing")
+		require.NotNil(t, meta.xmpPayload, "WebP XMP chunk missing")
+		checkExif(meta.exifPayload)
+		checkXMP(meta.xmpPayload)
+		img, err := vips.NewImageFromBuffer(data, nil)
+		require.NoError(t, err)
+		defer img.Close()
+		assert.Equal(t, vips.ImageTypeWebp, img.Format())
+	case "avif":
+		img, err := vips.NewImageFromBuffer(data, nil)
+		require.NoError(t, err)
+		defer img.Close()
+		// libvips reports a buffer loaded from AVIF as heif; the format filter
+		// still asked for AVIF and the container is AVIF.
+		assert.True(t, img.Format() == vips.ImageTypeAvif || img.Format() == vips.ImageTypeHeif,
+			"unexpected AVIF container format %v", img.Format())
+		assert.False(t, img.HasICCProfile(), "ICC profile must be stripped")
+		require.True(t, img.HasField("exif-data"), "AVIF EXIF missing")
+		require.True(t, img.HasField("xmp-data"), "AVIF XMP missing")
+		exif, err := img.GetBlob("exif-data")
+		require.NoError(t, err)
+		xmp, err := img.GetBlob("xmp-data")
+		require.NoError(t, err)
+		checkExif(exif)
+		checkXMP(xmp)
+		assert.True(t, img.Orientation() == 0 || img.Orientation() == 1,
+			"AVIF orientation must not rotate again, got %d", img.Orientation())
+	default:
+		t.Fatalf("unknown output format %q", format)
+	}
+}
+
+func (w wantAttribution) rightsOrEmpty() string {
+	return w.copyright
+}
+
+func assertSamePixels(t *testing.T, a, b []byte) {
+	t.Helper()
+	ia, err := vips.NewImageFromBuffer(a, nil)
+	require.NoError(t, err)
+	defer ia.Close()
+	ib, err := vips.NewImageFromBuffer(b, nil)
+	require.NoError(t, err)
+	defer ib.Close()
+	assert.Equal(t, ib.Format(), ia.Format())
+	require.Equal(t, ia.Width(), ib.Width())
+	require.Equal(t, ia.PageHeight(), ib.PageHeight())
+	require.Equal(t, ia.Bands(), ib.Bands())
+	require.NoError(t, ia.Subtract(ib))
+	require.NoError(t, ia.Abs())
+	maxDiff, err := ia.Max(nil)
+	require.NoError(t, err)
+	assert.Equal(t, 0.0, maxDiff, "pixels differ")
+}
+
+// --- tests -----------------------------------------------------------------
+
+func TestKeepAttributionFixtures(t *testing.T) {
+	tests := []struct {
+		name    string
+		fixture string
+		format  string
+		want    wantAttribution
+	}{
+		{"jpeg from jpeg", "full.jpg", "jpeg", wantFull},
+		{"webp from jpeg", "full.jpg", "webp", wantFull},
+		{"avif from jpeg", "full.jpg", "avif", wantFull},
+		{"webp from webp", "full.webp", "", wantFull},
+		{"avif from avif", "full.avif", "", wantFull},
+		{"cyrillic jpeg from jpeg", "cyrillic.jpg", "jpeg", wantCyrillic},
+		{"cyrillic webp from jpeg", "cyrillic.jpg", "webp", wantCyrillic},
+		{"cyrillic avif from jpeg", "cyrillic.jpg", "avif", wantCyrillic},
+		{"cyrillic webp from webp", "cyrillic.webp", "", wantCyrillic},
+		{"cyrillic avif from avif", "cyrillic.avif", "", wantCyrillic},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			format := tt.format
+			if format == "" {
+				format = map[string]string{"full.webp": "webp", "full.avif": "avif", "cyrillic.webp": "webp", "cyrillic.avif": "avif"}[tt.fixture]
+			}
+			out := renderAttributionFixture(t, keepAttributionOptions(), tt.fixture, testPath(tt.format, tt.fixture))
+			verifyAttributionOutput(t, format, out, tt.want)
+		})
+	}
+}
+
+func TestKeepAttributionNoMetadata(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		fixture string
+		format  string
+	}{
+		{"jpeg from jpeg", "no-metadata.jpg", "jpeg"},
+		{"webp from jpeg", "no-metadata.jpg", "webp"},
+		{"avif from jpeg", "no-metadata.jpg", "avif"},
+		{"webp source", "no-metadata.webp", ""},
+		{"avif source", "no-metadata.avif", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out := renderAttributionFixture(t, keepAttributionOptions(), tc.fixture, testPath(tc.format, tc.fixture))
+			assertNoForbiddenBytes(t, out)
+			switch tc.format {
+			case "jpeg":
+				meta := collectTestJPEG(t, out)
+				assert.Equal(t, 0, meta.exifCount, "no EXIF expected")
+				assert.Equal(t, 0, meta.xmpCount, "no XMP expected")
+				assert.Equal(t, 0, meta.iptcCount, "no IPTC expected")
+				assert.False(t, meta.hasICC)
+			case "webp":
+				meta := collectTestWebP(t, out)
+				assert.Nil(t, meta.exifPayload)
+				assert.Nil(t, meta.xmpPayload)
+				assert.False(t, meta.hasICC)
+			case "avif":
+				img, err := vips.NewImageFromBuffer(out, nil)
+				require.NoError(t, err)
+				defer img.Close()
+				assert.False(t, img.HasField("exif-data"))
+				assert.False(t, img.HasField("xmp-data"))
+				assert.False(t, img.HasICCProfile())
+			case "":
+				img, err := vips.NewImageFromBuffer(out, nil)
+				require.NoError(t, err)
+				defer img.Close()
+				assert.False(t, img.HasField("exif-data"))
+				assert.False(t, img.HasField("xmp-data"))
+				assert.False(t, img.HasICCProfile())
+			}
+		})
+	}
+}
+
+func TestKeepAttributionPreservesRotationAndColor(t *testing.T) {
+	tests := []struct {
+		name    string
+		fixture string
+		format  string
+		path    string
+		width   int
+		height  int
+	}{
+		{"jpeg orientation", "full.jpg", "jpeg", "fit-in/48x48/full.jpg", 36, 48},
+		{"webp orientation", "full.jpg", "webp", "fit-in/48x48/filters:format(webp)/full.jpg", 36, 48},
+		{"avif orientation", "full.jpg", "avif", "fit-in/48x48/filters:format(avif)/full.jpg", 36, 48},
+		{"webp source orientation", "full.webp", "webp", "fit-in/48x48/full.webp", 36, 48},
+		{"jpeg color profile", "full-icc.jpg", "jpeg", "fit-in/48x48/full-icc.jpg", 36, 48},
+		{"webp color profile", "full-icc.jpg", "webp", "fit-in/48x48/filters:format(webp)/full-icc.jpg", 36, 48},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			old := renderAttributionFixture(t, []Option{WithStripMetadata(true)}, tt.fixture, tt.path)
+			fresh := renderAttributionFixture(t, keepAttributionOptions(), tt.fixture, tt.path)
+			assertSamePixels(t, fresh, old)
+			verifyAttributionOutput(t, tt.format, fresh, wantFull)
+			img, err := vips.NewImageFromBuffer(fresh, nil)
+			require.NoError(t, err)
+			defer img.Close()
+			assert.Equal(t, tt.width, img.Width())
+			assert.Equal(t, tt.height, img.PageHeight())
+			assert.True(t, img.Orientation() == 0 || img.Orientation() == 1,
+				"libvips sees orientation %d after export", img.Orientation())
+		})
+	}
+}
+
+func TestKeepAttributionCompatibility(t *testing.T) {
+	t.Run("strip metadata without new option strips everything", func(t *testing.T) {
+		out := renderAttributionFixture(t, []Option{WithStripMetadata(true)}, "full.jpg", "fit-in/100x100/full.jpg")
+		meta := collectTestJPEG(t, out)
+		assert.Equal(t, 0, meta.exifCount)
+		assert.Equal(t, 0, meta.xmpCount)
+		assert.Equal(t, 0, meta.iptcCount)
+		assert.False(t, meta.hasICC)
+		assertNoForbiddenBytes(t, out)
+	})
+	t.Run("no options keeps all metadata as before", func(t *testing.T) {
+		out := renderAttributionFixture(t, nil, "full.jpg", "fit-in/100x100/full.jpg")
+		assert.Contains(t, string(out), "SYNTHETIC-MAKERNOTE-PRIVATE")
+		assert.Contains(t, string(out), "SERIAL-123456")
+		assert.Contains(t, string(out), "Sensitive Keyword")
+		meta := collectTestJPEG(t, out)
+		require.NotNil(t, meta.exifPayload)
+		info := parseTestTIFF(t, meta.exifPayload)
+		assert.True(t, info.hasGPS, "legacy path keeps GPS")
+		assert.True(t, info.hasThumb, "legacy path keeps EXIF thumbnail")
+		assert.Equal(t, 1, info.orientation,
+			"the legacy path rotates the pixels and writes orientation 1")
+	})
+	t.Run("keep attribution implies stripping", func(t *testing.T) {
+		out := renderAttributionFixture(t, []Option{WithKeepAttribution(true)}, "full.jpg", "fit-in/100x100/full.jpg")
+		verifyAttributionOutput(t, "jpeg", out, wantFull)
+	})
+	t.Run("explicit strip_metadata wins", func(t *testing.T) {
+		path := "fit-in/100x100/filters:strip_metadata()/full.jpg"
+		out := renderAttributionFixture(t, keepAttributionOptions(), "full.jpg", path)
+		meta := collectTestJPEG(t, out)
+		assert.Equal(t, 0, meta.exifCount)
+		assert.Equal(t, 0, meta.xmpCount)
+		assert.Equal(t, 0, meta.iptcCount)
+		assert.False(t, meta.hasICC)
+		assertNoForbiddenBytes(t, out)
+	})
+	t.Run("explicit strip_exif wins", func(t *testing.T) {
+		path := "fit-in/100x100/filters:strip_exif()/full.jpg"
+		out := renderAttributionFixture(t, keepAttributionOptions(), "full.jpg", path)
+		meta := collectTestJPEG(t, out)
+		assert.Equal(t, 0, meta.exifCount)
+		assert.Equal(t, 0, meta.xmpCount)
+		assert.Equal(t, 0, meta.iptcCount)
+		assert.False(t, meta.hasICC)
+		assertNoForbiddenBytes(t, out)
+	})
+	t.Run("max_bytes retry keeps the whitelist", func(t *testing.T) {
+		path := "fit-in/100x100/filters:max_bytes(200):format(jpeg)/full.jpg"
+		out := renderAttributionFixture(t, keepAttributionOptions(), "full.jpg", path)
+		meta := collectTestJPEG(t, out)
+		require.Equal(t, 1, meta.exifCount)
+		require.Equal(t, 1, meta.xmpCount)
+		require.Equal(t, 1, meta.iptcCount)
+		verifyAttributionOutput(t, "jpeg", out, wantFull)
+	})
+	t.Run("strip_exif with keep attribution alone", func(t *testing.T) {
+		path := "fit-in/100x100/filters:strip_exif()/full.jpg"
+		out := renderAttributionFixture(t, []Option{WithKeepAttribution(true)}, "full.jpg", path)
+		meta := collectTestJPEG(t, out)
+		assert.Equal(t, 0, meta.exifCount)
+		assert.Equal(t, 0, meta.xmpCount)
+		assert.Equal(t, 0, meta.iptcCount)
+	})
+}
+
+func TestKeepAttributionCorruptAndHuge(t *testing.T) {
+	t.Run("corrupt metadata does not fail the image", func(t *testing.T) {
+		out := renderAttributionFixture(t, keepAttributionOptions(), "corrupt.jpg", "fit-in/100x100/corrupt.jpg")
+		img, err := vips.NewImageFromBuffer(out, nil)
+		require.NoError(t, err)
+		defer img.Close()
+		assert.Equal(t, vips.ImageTypeJpeg, img.Format())
+		assertNoForbiddenBytes(t, out)
+		meta := collectTestJPEG(t, out)
+		if meta.exifPayload != nil {
+			info := parseTestTIFF(t, meta.exifPayload)
+			assert.Empty(t, info.forbidden)
+			assert.False(t, info.hasGPS)
+		}
+		if meta.xmpPayload != nil {
+			info := parseTestXMP(t, meta.xmpPayload)
+			assert.Empty(t, info.forbidden)
+		}
+	})
+	t.Run("huge metadata is bounded", func(t *testing.T) {
+		out := renderAttributionFixture(t, keepAttributionOptions(), "huge.jpg", "fit-in/100x100/huge.jpg")
+		assert.Less(t, len(out), 125920, "output should not carry the huge source blocks")
+		assertNoForbiddenBytes(t, out)
+		meta := collectTestJPEG(t, out)
+		require.NotNil(t, meta.exifPayload)
+		require.NotNil(t, meta.xmpPayload)
+		require.NotNil(t, meta.iptcPayloads)
+		exifInfo := parseTestTIFF(t, meta.exifPayload)
+		assert.Empty(t, exifInfo.forbidden)
+		assert.False(t, exifInfo.hasGPS)
+		assert.False(t, exifInfo.hasThumb)
+		assert.NotEmpty(t, exifInfo.artist)
+		assert.LessOrEqual(t, len(exifInfo.artist), maxAttributionFieldBytes)
+		assert.LessOrEqual(t, len(exifInfo.copyright), maxAttributionFieldBytes)
+		xmpInfo := parseTestXMP(t, meta.xmpPayload)
+		assert.Empty(t, xmpInfo.forbidden)
+		require.NotEmpty(t, xmpInfo.creators)
+		for _, a := range xmpInfo.creators {
+			assert.LessOrEqual(t, len(a), maxAttributionFieldBytes)
+		}
+		assert.LessOrEqual(t, len(xmpInfo.rights), maxAttributionFieldBytes)
+		assert.LessOrEqual(t, len(xmpInfo.credit), maxAttributionFieldBytes)
+		iptcInfo := parseTestIPTC(t, meta.iptcPayloads[0])
+		assert.Empty(t, iptcInfo.forbidden)
+		require.NotEmpty(t, iptcInfo.byLines)
+		for _, a := range iptcInfo.byLines {
+			assert.LessOrEqual(t, len(a), maxAttributionFieldBytes)
+		}
+		assert.LessOrEqual(t, len(iptcInfo.credit), maxAttributionFieldBytes)
+		assert.LessOrEqual(t, len(iptcInfo.copyright), maxAttributionFieldBytes)
+	})
+	t.Run("parsers reject malformed and oversized blocks", func(t *testing.T) {
+		artist, copyright := parseExifAttribution([]byte("II*\x00\x08\x00\x00\x00\x01\x00\x3b\x01\x02\x00\xff\xff\xff\xff\x08\x00\x00\x00"))
+		assert.Empty(t, artist)
+		assert.Empty(t, copyright)
+
+		hugeXMP := append([]byte("<x:xmpmeta><dc:creator>"), bytes.Repeat([]byte("A"), maxAttributionInputBytes+16)...)
+		hugeXMP = append(hugeXMP, []byte("</dc:creator></x:xmpmeta>")...)
+		xmpInfo := parseXmpAttribution(hugeXMP)
+		assert.Empty(t, xmpInfo.Authors)
+		assert.Empty(t, xmpInfo.Credit)
+		assert.Empty(t, xmpInfo.Copyright)
+
+		badXML := parseXmpAttribution([]byte("<x:xmpmeta><unclosed><dc:creator>Author"))
+		assert.Empty(t, badXML.Authors)
+
+		truncatedIPTC := []byte("Photoshop 3.0\x00" + "8BIM\x04\x04\x00\x00\xff\xff\xff\xff" + "\x1c\x02\x50\x80\x04\xff\xff\xff\xff")
+		iptcInfo := parseIptcAttribution(truncatedIPTC)
+		assert.Empty(t, iptcInfo.Authors)
+		assert.Empty(t, iptcInfo.Credit)
+		assert.Empty(t, iptcInfo.Copyright)
+
+		badEXIF := parseXmpAttribution([]byte("not xml at all"))
+		assert.Empty(t, badEXIF.Authors)
+	})
+}
+
+func TestKeepAttributionMultipleAuthorsAndXMLCharacters(t *testing.T) {
+	out := renderAttributionFixture(t, keepAttributionOptions(), "cyrillic.jpg", "fit-in/100x100/cyrillic.jpg")
+	meta := collectTestJPEG(t, out)
+	xmp := parseTestXMP(t, meta.xmpPayload)
+	require.Len(t, xmp.creators, 2)
+	assert.Equal(t, "Иван Автор", xmp.creators[0])
+	assert.Equal(t, "Мария & <Соавтор>", xmp.creators[1])
+	assert.Contains(t, string(meta.xmpPayload), "Мария &amp; &lt;Соавтор&gt;",
+		"XML special characters must be escaped")
+	iptc := parseTestIPTC(t, meta.iptcPayloads[0])
+	require.Len(t, iptc.byLines, 2)
+	assert.Equal(t, []string{"Иван Автор", "Мария & <Соавтор>"}, iptc.byLines)
+	exif := parseTestTIFF(t, meta.exifPayload)
+	assert.Equal(t, "Иван Автор; Мария & <Соавтор>", exif.artist)
+}
+
+func TestKeepAttributionOption(t *testing.T) {
+	v := NewProcessor(WithKeepAttribution(true))
+	assert.True(t, v.KeepAttribution)
+	v2 := NewProcessor()
+	assert.False(t, v2.KeepAttribution)
+}

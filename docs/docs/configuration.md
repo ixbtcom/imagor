@@ -301,6 +301,7 @@ VIPS_AVIF_QUALITY=60         # AVIF quality 1-100 when no quality is requested
 VIPS_JXL_QUALITY=80          # JPEG XL quality 1-100 when no quality is requested
 VIPS_STRIP_COLOR_PROFILE=1   # Strip embedded ICC color profiles while preserving other metadata
 VIPS_STRIP_METADATA=1        # Strip all metadata from output images
+VIPS_KEEP_ATTRIBUTION=1      # Strip all metadata except author and rights fields
 VIPS_VECTOR=167772160        # libvips vector target disable bitmask; matches native VIPS_VECTOR semantics
 
 # Smart crop
@@ -318,6 +319,20 @@ VIPS_CACHE_MAX_HEIGHT=2000   # Max image height to cache (default 2000)
 VIPS_CACHE_TTL=              # Cache entry TTL. 0 = no expiry (LRU eviction only)
 VIPS_CACHE_FORMAT=pixel      # Cache format: pixel (default), png (lossless), webp (lossy)
 ```
+
+`VIPS_KEEP_ATTRIBUTION` keeps only attribution metadata and implies stripping every other
+field. The kept fields are EXIF `Artist` and `Copyright`, IPTC `By-line`, `Credit` and
+`Copyright Notice`, and XMP `dc:creator`, `dc:rights` and `photoshop:Credit`. They are rebuilt
+from a whitelist: GPS, serial numbers, exposure data, the EXIF thumbnail, MakerNote and any
+other source property are not copied, including properties inside XMP and IPTC. Each value is
+bounded, so a damaged or very large source block does not fail the image or make a small
+thumbnail huge.
+
+An explicit `strip_metadata()` or `strip_exif()` filter in the URL still removes the
+attribution fields. `raw()` requests and pass-through responses serve the source bytes without
+re-encoding, so neither setting applies to them. The setting does not change result storage
+keys: cached variants produced before it was enabled keep serving their old bytes until the
+result cache is purged.
 
 ## Internal HTTP Purge
 

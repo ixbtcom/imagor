@@ -35,6 +35,13 @@ func TestWithVips(t *testing.T) {
 	}, processor.Quality)
 }
 
+func TestWithVipsKeepAttribution(t *testing.T) {
+	srv := config.CreateServer([]string{"-vips-keep-attribution"}, WithVips)
+	app := srv.App.(*imagor.Imagor)
+	processor := app.Processors[0].(*vipsprocessor.Processor)
+	assert.True(t, processor.KeepAttribution)
+}
+
 func TestWithVipsCacheFormat(t *testing.T) {
 	tests := []struct {
 		flag string
