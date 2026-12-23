@@ -325,8 +325,8 @@ field. The kept fields are EXIF `Artist` and `Copyright`, IPTC `By-line`, `Credi
 `Copyright Notice`, and XMP `dc:creator`, `dc:rights` and `photoshop:Credit`. They are rebuilt
 from a whitelist: GPS, serial numbers, exposure data, the EXIF thumbnail, MakerNote and any
 other source property are not copied, including properties inside XMP and IPTC. Each value is
-bounded, so a damaged or very large source block does not fail the image or make a small
-thumbnail huge.
+bounded and at most 16 authors are kept, so a damaged or very large source block does not fail
+the image or make a small thumbnail huge.
 
 An explicit `strip_metadata()` or `strip_exif()` filter in the URL still removes the
 attribution fields. `raw()` requests and pass-through responses serve the source bytes without

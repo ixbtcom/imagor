@@ -172,6 +172,9 @@ func stripExifKeepingGainmap(img *vips.Image) error {
 			img.RemoveField(field)
 		}
 	}
+	// A lazy loader exposes the legacy misspelt field outside GetFields; the
+	// first removal can reveal it, so remove it once more.
+	img.RemoveField("ipct-data")
 	return nil
 }
 
