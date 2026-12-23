@@ -118,6 +118,7 @@ type exportParams struct {
 	palette           bool
 	stripColorProfile bool
 	stripMetadata     bool
+	keepAttribution   bool
 	lossless          bool
 	maxBytes          int
 }
@@ -251,6 +252,15 @@ func (v *Processor) process(
 		return imagor.NewBlobFromJsonMarshal(m), nil
 	}
 
+	// Read the whitelist before the export starts evaluating a lazy source:
+	// filters such as strip_exif() have already removed the blocks by now, and
+	// libvips must not re-read them while pixels are decoded.
+	var attributionMeta *attribution
+	if params.keepAttribution {
+		extracted := extractAttribution(img)
+		attributionMeta = &extracted
+	}
+
 	// Strip the embedded ICC color profile before export when requested directly
 	// or as part of strip_metadata. This ensures proper colour conversion to
 	// sRGB before the profile is removed, matching strip_icc.
@@ -268,7 +278,7 @@ func (v *Processor) process(
 		params.quality = v.Quality[params.format]
 	}
 	for {
-		buf, err := v.export(img, params.format, params.compression, params.quality, params.palette, params.bitdepth, params.stripMetadata, params.lossless)
+		buf, err := v.export(img, params.format, params.compression, params.quality, params.palette, params.bitdepth, params.stripMetadata, attributionMeta, params.lossless)
 		if err != nil {
 			return nil, WrapErr(err)
 		}
@@ -326,7 +336,8 @@ func (v *Processor) extractExportParams(p imagorpath.Params) (*exportParams, *fi
 		compression       int
 		palette           bool
 		stripColorProfile = v.StripColorProfile
-		stripMetadata     = v.StripMetadata
+		stripMetadata     = v.StripMetadata || v.KeepAttribution
+		keepAttribution   = v.KeepAttribution
 		lossless          bool
 		maxBytes          int
 		format            = vips.ImageTypeUnknown
@@ -376,6 +387,7 @@ func (v *Processor) extractExportParams(p imagorpath.Params) (*exportParams, *fi
 			}
 		case "strip_metadata":
 			stripMetadata = true
+			keepAttribution = false
 			reports.record("strip_metadata", true)
 		case "strip_icc":
 			stripColorProfile = true
@@ -402,6 +414,7 @@ func (v *Processor) extractExportParams(p imagorpath.Params) (*exportParams, *fi
 		palette:           palette,
 		stripColorProfile: stripColorProfile,
 		stripMetadata:     stripMetadata,
+		keepAttribution:   keepAttribution,
 		lossless:          lossless,
 		maxBytes:          maxBytes,
 	}, reports
@@ -1113,10 +1126,26 @@ func supportedSaveFormat(format vips.ImageType) vips.ImageType {
 }
 
 func (v *Processor) export(
-	image *vips.Image, format vips.ImageType, compression int, quality int, palette bool, bitdepth int, stripMetadata bool, lossless bool,
+	image *vips.Image, format vips.ImageType, compression int, quality int, palette bool, bitdepth int,
+	stripMetadata bool, attribution *attribution, lossless bool,
 ) ([]byte, error) {
 	if _, err := v.CheckResolution(image, nil); err != nil {
 		return nil, err
+	}
+	keep := vips.KeepAll
+	if stripMetadata {
+		keep = vips.KeepNone
+		if attribution != nil {
+			keep = applyAttributionMetadata(image, *attribution)
+			if keep == 0 {
+				keep = vips.KeepNone
+			}
+		}
+	}
+	jpegKeep := keep
+	if stripMetadata && image.HasField("gainmap-data") {
+		// The gain map is part of the image, not metadata.
+		jpegKeep |= vips.KeepGainmap
 	}
 	switch format {
 	case vips.ImageTypePng:
@@ -1131,11 +1160,7 @@ func (v *Processor) export(
 		if compression > 0 {
 			opts.Compression = vips.Ptr(compression)
 		}
-		if stripMetadata {
-			opts.Keep = vips.Ptr(vips.KeepNone)
-		} else {
-			opts.Keep = vips.Ptr(vips.KeepAll)
-		}
+		opts.Keep = vips.Ptr(keep)
 		return image.PngsaveBuffer(opts)
 	case vips.ImageTypeWebp:
 		opts := &vips.WebpsaveBufferOptions{
@@ -1145,11 +1170,7 @@ func (v *Processor) export(
 		if quality > 0 {
 			opts.Q = vips.Ptr(quality)
 		}
-		if stripMetadata {
-			opts.Keep = vips.Ptr(vips.KeepNone)
-		} else {
-			opts.Keep = vips.Ptr(vips.KeepAll)
-		}
+		opts.Keep = vips.Ptr(keep)
 		return image.WebpsaveBuffer(opts)
 	case vips.ImageTypeJxl:
 		opts := &vips.JxlsaveBufferOptions{
@@ -1160,28 +1181,17 @@ func (v *Processor) export(
 		if quality > 0 {
 			opts.Q = vips.Ptr(quality)
 		}
-		if stripMetadata {
-			opts.Keep = vips.Ptr(vips.KeepNone)
-		} else {
-			opts.Keep = vips.Ptr(vips.KeepAll)
-		}
+		opts.Keep = vips.Ptr(keep)
 		return image.JxlsaveBuffer(opts)
 	case vips.ImageTypeTiff:
 		opts := &vips.TiffsaveBufferOptions{
-			Q: quality,
-		}
-		if stripMetadata {
-			opts.Keep = vips.Ptr(vips.KeepNone)
-		} else {
-			opts.Keep = vips.Ptr(vips.KeepAll)
+			Q:    quality,
+			Keep: vips.Ptr(keep),
 		}
 		return image.TiffsaveBuffer(opts)
 	case vips.ImageTypeGif:
-		opts := &vips.GifsaveBufferOptions{}
-		if stripMetadata {
-			opts.Keep = vips.Ptr(vips.KeepNone)
-		} else {
-			opts.Keep = vips.Ptr(vips.KeepAll)
+		opts := &vips.GifsaveBufferOptions{
+			Keep: vips.Ptr(keep),
 		}
 		return image.GifsaveBuffer(opts)
 	case vips.ImageTypeAvif:
@@ -1190,40 +1200,27 @@ func (v *Processor) export(
 			Compression: vips.HeifCompressionAv1,
 			Lossless:    lossless,
 		}
-		if stripMetadata {
-			opts.Keep = vips.Ptr(vips.KeepNone)
-		} else {
-			opts.Keep = vips.Ptr(vips.KeepAll)
-		}
+		opts.Keep = vips.Ptr(keep)
 		opts.Effort = vips.Ptr(9 - v.AvifSpeed)
 		return image.HeifsaveBuffer(opts)
 	case vips.ImageTypeHeif:
 		opts := &vips.HeifsaveBufferOptions{
 			Q:        quality,
 			Lossless: lossless,
-		}
-		if stripMetadata {
-			opts.Keep = vips.Ptr(vips.KeepNone)
-		} else {
-			opts.Keep = vips.Ptr(vips.KeepAll)
+			Keep:     vips.Ptr(keep),
 		}
 		return image.HeifsaveBuffer(opts)
 	case vips.ImageTypeJp2k:
 		opts := &vips.Jp2ksaveBufferOptions{
 			Q:        quality,
 			Lossless: lossless,
-		}
-		if stripMetadata {
-			opts.Keep = vips.Ptr(vips.KeepNone)
-		} else {
-			opts.Keep = vips.Ptr(vips.KeepAll)
+			Keep:     vips.Ptr(keep),
 		}
 		return image.Jp2ksaveBuffer(opts)
 	default:
 		opts := &vips.JpegsaveBufferOptions{}
 		if v.MozJPEG {
 			opts.Q = 75
-			opts.Keep = vips.Ptr(vips.KeepNone)
 			opts.OptimizeCoding = true
 			opts.Interlace = true
 			opts.OptimizeScans = true
@@ -1233,13 +1230,12 @@ func (v *Processor) export(
 		if quality > 0 {
 			opts.Q = quality
 		}
-		if stripMetadata {
+		switch {
+		case stripMetadata:
+			opts.Keep = vips.Ptr(jpegKeep)
+		case v.MozJPEG:
 			opts.Keep = vips.Ptr(vips.KeepNone)
-			if image.HasField("gainmap-data") {
-				// The gain map is part of the image, not metadata.
-				opts.Keep = vips.Ptr(vips.KeepGainmap)
-			}
-		} else if !v.MozJPEG {
+		default:
 			opts.Keep = vips.Ptr(vips.KeepAll)
 		}
 		return image.JpegsaveBuffer(opts)

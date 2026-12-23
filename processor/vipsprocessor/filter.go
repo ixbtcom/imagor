@@ -458,7 +458,14 @@ func stripExif(_ context.Context, img *vips.Image, _ imagor.LoadFunc, _ ...strin
 	if img.Format() == vips.ImageTypeUhdr {
 		return true, stripExifKeepingGainmap(img)
 	}
-	return true, img.RemoveExif()
+	if err = img.RemoveExif(); err != nil {
+		return true, err
+	}
+	// libvips used to expose the same IPTC block under this misspelt name,
+	// and vips_copy can keep it after RemoveExif. It must not survive a
+	// request that explicitly removes EXIF.
+	img.RemoveField("ipct-data")
+	return true, nil
 }
 
 func trim(ctx context.Context, img *vips.Image, _ imagor.LoadFunc, args ...string) (processed bool, err error) {

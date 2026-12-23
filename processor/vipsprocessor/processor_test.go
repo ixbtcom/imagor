@@ -380,7 +380,7 @@ func TestProcessor(t *testing.T) {
 		require.NoError(t, err)
 		defer src.Close()
 
-		buf, err := v.export(src, vips.ImageTypeWebp, 0, 0, false, 0, false, true)
+		buf, err := v.export(src, vips.ImageTypeWebp, 0, 0, false, 0, false, nil, true)
 		require.NoError(t, err)
 
 		out, err := vips.NewImageFromBuffer(buf, nil)
@@ -406,7 +406,7 @@ func TestProcessor(t *testing.T) {
 			{"jp2k", vips.ImageTypeJp2k},
 		} {
 			t.Run(f.name, func(t *testing.T) {
-				buf, err := v.export(src, f.format, 0, 0, false, 0, false, true)
+				buf, err := v.export(src, f.format, 0, 0, false, 0, false, nil, true)
 				require.NoError(t, err)
 
 				out, err := vips.NewImageFromBuffer(buf, nil)

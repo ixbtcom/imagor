@@ -74,6 +74,7 @@ type Processor struct {
 	MozJPEG              bool
 	StripColorProfile    bool
 	StripMetadata        bool
+	KeepAttribution      bool
 	AvifSpeed            int
 	Quality              map[vips.ImageType]int
 	VectorDisableTargets int64
