@@ -32,7 +32,6 @@ const (
 	dcNamespace         = "http://purl.org/dc/elements/1.1/"
 	rdfNamespace        = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
 	photoshopNamespace  = "http://ns.adobe.com/photoshop/1.0/"
-	xmlNamespace        = "http://www.w3.org/XML/1998/namespace"
 	exifTagArtist       = 0x013B
 	exifTagCopyright    = 0x8298
 	iptcTagByLine       = 80
@@ -565,7 +564,8 @@ func removeAttributionFields(img *vips.Image) {
 	for _, field := range img.GetFields() {
 		switch {
 		case field == "exif-data", field == "xmp-data", field == "iptc-data",
-			field == "ipct-data", field == "jpeg-thumbnail-data", field == "orientation":
+			field == "ipct-data", field == "jpeg-thumbnail-data", field == "orientation",
+			field == "xml":
 			img.RemoveField(field)
 		case strings.HasPrefix(field, "exif-"),
 			strings.HasPrefix(field, "iptc-"),
@@ -714,13 +714,10 @@ func buildAttributionIptc(a attribution) []byte {
 }
 
 func iptcDataset(record, dataset byte, value []byte) []byte {
-	out := make([]byte, 0, len(value)+8)
+	// Every value is bounded by maxAttributionFieldBytes before it reaches
+	// here, so the two-byte IIM length always fits.
+	out := make([]byte, 0, len(value)+5)
 	out = append(out, 0x1C, record, dataset)
-	if len(value) <= 0x7FFF {
-		out = binary.BigEndian.AppendUint16(out, uint16(len(value)))
-	} else {
-		out = binary.BigEndian.AppendUint16(out, 0x8000|4)
-		out = binary.BigEndian.AppendUint32(out, uint32(len(value)))
-	}
+	out = binary.BigEndian.AppendUint16(out, uint16(len(value)))
 	return append(out, value...)
 }
