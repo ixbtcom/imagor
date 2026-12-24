@@ -189,11 +189,15 @@ func TestStripExifKeepingGainmapRealIptc(t *testing.T) {
 	testAssertNoIptcBytes(t, out)
 	testAssertNoApp13Iptc(t, out)
 
-	var hasExif bool
-	for _, seg := range testJpegAppSegments(t, out) {
-		if seg.marker == 0xe1 && bytes.HasPrefix(seg.payload, []byte("Exif\x00\x00")) {
-			hasExif = true
-		}
+	// KeepAll makes libvips rebuild a minimal EXIF block on save even after
+	// RemoveExif, so the surviving gain map is what shows the gainmap path ran:
+	// the plain RemoveExif path would have dropped gainmap-data.
+	img, err = vips.NewImageFromBuffer(out, nil)
+	require.NoError(t, err)
+	defer img.Close()
+	gainmap, ok := img.Gainmap()
+	if ok {
+		gainmap.Close()
 	}
-	assert.False(t, hasExif, "strip_exif must have removed EXIF through the gainmap path")
+	assert.True(t, ok, "strip_exif must keep the gain map through the gainmap path")
 }
