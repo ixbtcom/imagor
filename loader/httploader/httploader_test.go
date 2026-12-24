@@ -211,6 +211,8 @@ func TestWithAllowedSourcesRedirect(t *testing.T) {
 		b, err := blob.ReadAll()
 		assert.Empty(t, b)
 		assert.ErrorIs(t, err, imagor.ErrSourceNotAllowed)
+		// http.Client wraps the redirect refusal in *url.Error; the status must survive.
+		assert.Equal(t, http.StatusForbidden, imagor.WrapError(err).Code)
 	})
 
 	t.Run("Allowed redirect", func(t *testing.T) {

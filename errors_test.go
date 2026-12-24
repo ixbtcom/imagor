@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/url"
@@ -77,4 +78,48 @@ func TestWrapErrorPermanentSourceFailures(t *testing.T) {
 
 	// Other generic failures stay internal errors.
 	assert.Equal(t, http.StatusInternalServerError, WrapError(errors.New("boom")).Code)
+}
+
+func TestWrapErrorRefusedRedirect(t *testing.T) {
+	// http.Client returns the CheckRedirect error inside *url.Error.
+	err := &url.Error{Op: "Get", URL: "https://example.com/a.jpg", Err: ErrSourceNotAllowed}
+	assert.Equal(t, ErrSourceNotAllowed, WrapError(err))
+}
+
+// Unwrapping is the last branch of WrapError. These results predate it and must
+// not depend on it, including errors that also carry an imagor Error inside.
+func TestWrapErrorUnwrapKeepsOtherBranches(t *testing.T) {
+	urlErr := func(err error) error { return &url.Error{Op: "Get", URL: "https://example.com/a.jpg", Err: err} }
+	forward := ErrForward{imagorpath.Params{Image: "foo"}}
+	hostname := x509.HostnameError{Certificate: &x509.Certificate{}, Host: "example.com"}
+	tests := []struct {
+		name string
+		err  error
+		code int
+	}{
+		{"nil", nil, http.StatusInternalServerError},
+		{"plain imagor error", ErrTooManyRequests, http.StatusTooManyRequests},
+		{"forward", forward, http.StatusNotAcceptable},
+		{"wrapped forward", urlErr(forward), http.StatusInternalServerError},
+		{"net timeout", urlErr(&net.DNSError{IsTimeout: true}), http.StatusRequestTimeout},
+		{"wrapped imagor timeout", urlErr(ErrTimeout), http.StatusRequestTimeout},
+		{"wrapped source 504 stays a timeout", urlErr(NewErrorFromStatusCode(http.StatusGatewayTimeout)), http.StatusRequestTimeout},
+		{"deadline", fmt.Errorf("load: %w", context.DeadlineExceeded), http.StatusRequestTimeout},
+		{"deadline joined with status", errors.Join(ErrSourceNotAllowed, context.DeadlineExceeded), http.StatusRequestTimeout},
+		{"tls verification", urlErr(&tls.CertificateVerificationError{Err: hostname}), http.StatusNotFound},
+		{"tls unknown authority", urlErr(x509.UnknownAuthorityError{}), http.StatusNotFound},
+		{"tls joined with status", errors.Join(ErrSourceNotAllowed, hostname), http.StatusNotFound},
+		{"nxdomain", urlErr(&net.DNSError{IsNotFound: true}), http.StatusNotFound},
+		{"text form", errors.New(ErrMaxSizeExceeded.Error()), http.StatusBadRequest},
+		{"no status inside", urlErr(errors.New("connection reset by peer")), http.StatusInternalServerError},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.code, WrapError(tt.err).Code)
+		})
+	}
+
+	// The text branch still wins, so details appended to the message survive.
+	e := WrapError(fmt.Errorf("%w: a.jpg", ErrSourceNotAllowed))
+	assert.Equal(t, NewError("http source not allowed: a.jpg", http.StatusForbidden), e)
 }

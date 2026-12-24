@@ -121,6 +121,13 @@ func WrapError(err error) Error {
 			return NewError(match[2], code)
 		}
 	}
+	// Last resort before 500: a status wrapped by another error, e.g. a refused
+	// redirect (ErrSourceNotAllowed) that http.Client returns inside *url.Error.
+	// Kept after every other branch so their results do not change.
+	var wrapped Error
+	if errors.As(err, &wrapped) {
+		return wrapped
+	}
 	msg := strings.Replace(err.Error(), "\n", "", -1)
 	return NewError(msg, http.StatusInternalServerError)
 }
