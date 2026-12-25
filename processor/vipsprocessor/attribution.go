@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/xml"
 	"io"
+	"net/url"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -18,20 +19,35 @@ import (
 // thumbnails and MakerNote are never carried across, even inside an XMP or
 // IPTC block that originally held them.
 const (
-	// maxAttributionFieldBytes bounds each name, credit and copyright value.
-	// The values end up in small JPEG segments and in XMP packets, so a source
-	// block cannot make an otherwise small thumbnail huge.
+	// maxAttributionFieldBytes bounds each name, credit, copyright and link
+	// value. The values end up in small JPEG segments and in XMP packets, so a
+	// source block cannot make an otherwise small thumbnail huge.
 	maxAttributionFieldBytes = 1024
 	// maxAttributionAuthors bounds how many authors one image can carry.
 	maxAttributionAuthors = 16
+	// maxAttributionLicensors bounds the plus:Licensor bag. Three covers the
+	// common case and keeps a crafted source block from growing the XMP packet.
+	maxAttributionLicensors = 3
 	// maxAttributionInputBytes bounds the metadata blocks parsed below. Larger
 	// blocks are ignored rather than decoded, and the image itself is always
 	// produced.
 	maxAttributionInputBytes = 1 << 20
+	// maxXmpDepth bounds XML nesting while parsing an XMP packet. XMP is a
+	// shallow format; deeper input is truncated instead of spending work on a
+	// crafted document.
+	maxXmpDepth = 128
 
-	dcNamespace         = "http://purl.org/dc/elements/1.1/"
-	rdfNamespace        = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
-	photoshopNamespace  = "http://ns.adobe.com/photoshop/1.0/"
+	dcNamespace        = "http://purl.org/dc/elements/1.1/"
+	rdfNamespace       = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+	photoshopNamespace = "http://ns.adobe.com/photoshop/1.0/"
+	plusNamespace      = "http://ns.useplus.org/ldf/xmp/1.0/"
+	xmpRightsNamespace = "http://ns.adobe.com/xap/1.0/rights/"
+	iptcExtNamespace   = "http://iptc.org/std/Iptc4xmpExt/2008-02-29/"
+	xmlNamespace       = "http://www.w3.org/XML/1998/namespace"
+	// iptcSourceTypeHost and iptcSourceTypePath identify the IPTC
+	// digitalsourcetype vocabulary that Iptc4xmpExt:DigitalSourceType points at.
+	iptcSourceTypeHost  = "cv.iptc.org"
+	iptcSourceTypePath  = "/newscodes/digitalsourcetype/"
 	exifTagArtist       = 0x013B
 	exifTagCopyright    = 0x8298
 	iptcTagByLine       = 80
@@ -43,9 +59,20 @@ const (
 
 // attribution is the restricted metadata set a keep-attribution export writes.
 type attribution struct {
-	Authors   []string
-	Credit    string
-	Copyright string
+	Authors           []string
+	Credit            string
+	Copyright         string
+	Licensors         []attributionLicensor
+	WebStatement      string
+	DigitalSourceType string
+}
+
+// attributionLicensor is one plus:Licensor structure. Only the name and the
+// URL are kept; the email, phone, address and ID fields in the same structure
+// are personal data and are never copied.
+type attributionLicensor struct {
+	Name string
+	URL  string
 }
 
 // extractAttribution reads the whitelist from an already loaded image. It is
@@ -57,17 +84,6 @@ func extractAttribution(img *vips.Image) attribution {
 		artist, copyright := parseExifAttribution(raw)
 		exif.Authors = splitExifAuthors(artist)
 		exif.Copyright = copyright
-	}
-	if len(exif.Authors) == 0 && exif.Copyright == "" {
-		// A loader that failed to parse the raw block may still have exposed
-		// the parsed tags. They come from the same source, so the whitelist
-		// still applies.
-		if artist, err := img.GetString("exif-ifd0-Artist"); err == nil {
-			exif.Authors = splitExifAuthors(artist)
-		}
-		if copyright, err := img.GetString("exif-ifd0-Copyright"); err == nil {
-			exif.Copyright = copyright
-		}
 	}
 
 	var xmp attribution
@@ -91,6 +107,9 @@ func extractAttribution(img *vips.Image) attribution {
 	out.Authors = appendUniqueAttribution(out.Authors, exif.Authors...)
 	out.Credit = firstNonEmpty(xmp.Credit, iptc.Credit)
 	out.Copyright = firstNonEmpty(xmp.Copyright, iptc.Copyright, exif.Copyright)
+	out.Licensors = appendUniqueLicensors(out.Licensors, xmp.Licensors...)
+	out.WebStatement = firstNonEmpty(xmp.WebStatement)
+	out.DigitalSourceType = firstNonEmpty(xmp.DigitalSourceType)
 	out.normalize()
 	return out
 }
@@ -140,9 +159,35 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
+func appendUniqueLicensors(dst []attributionLicensor, values ...attributionLicensor) []attributionLicensor {
+	for _, value := range values {
+		if len(dst) >= maxAttributionLicensors {
+			break
+		}
+		value.Name = limitAttributionText(value.Name)
+		value.URL = sanitizeAttributionURL(value.URL)
+		if value.Name == "" && value.URL == "" {
+			continue
+		}
+		found := false
+		for _, existing := range dst {
+			if existing == value {
+				found = true
+				break
+			}
+		}
+		if !found {
+			dst = append(dst, value)
+		}
+	}
+	return dst
+}
+
 func (a *attribution) normalize() {
 	a.Credit = limitAttributionText(a.Credit)
 	a.Copyright = limitAttributionText(a.Copyright)
+	a.WebStatement = sanitizeAttributionURL(a.WebStatement)
+	a.DigitalSourceType = sanitizeDigitalSourceType(a.DigitalSourceType)
 	authors := a.Authors[:0]
 	for _, author := range a.Authors {
 		author = limitAttributionText(author)
@@ -164,6 +209,7 @@ func (a *attribution) normalize() {
 		}
 	}
 	a.Authors = authors
+	a.Licensors = appendUniqueLicensors(nil, a.Licensors...)
 }
 
 // limitAttributionText makes a value valid UTF-8, trims the surrounding
@@ -180,6 +226,52 @@ func limitAttributionText(value string) string {
 		n--
 	}
 	return strings.TrimSpace(value[:n])
+}
+
+// sanitizeAttributionURL keeps only an absolute http or https link. A link is
+// copied into the output XMP, so other schemes, credentials and control
+// characters are rejected rather than rewritten.
+func sanitizeAttributionURL(value string) string {
+	value = limitAttributionText(value)
+	if value == "" {
+		return ""
+	}
+	for _, r := range value {
+		if r <= 0x20 || r == 0x7f {
+			return ""
+		}
+	}
+	u, err := url.Parse(value)
+	if err != nil || u.Host == "" || u.User != nil {
+		return ""
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https":
+		return value
+	default:
+		return ""
+	}
+}
+
+// sanitizeDigitalSourceType keeps only a URI from the IPTC digitalsourcetype
+// vocabulary. The property is defined as a controlled-vocabulary URI, and
+// checking it keeps arbitrary source text out of the output.
+func sanitizeDigitalSourceType(value string) string {
+	value = sanitizeAttributionURL(value)
+	if value == "" {
+		return ""
+	}
+	u, err := url.Parse(value)
+	if err != nil || !strings.EqualFold(u.Host, iptcSourceTypeHost) {
+		return ""
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return ""
+	}
+	if !strings.HasPrefix(u.Path, iptcSourceTypePath) || len(u.Path) <= len(iptcSourceTypePath) {
+		return ""
+	}
+	return value
 }
 
 // decodeMetadataText decodes an arbitrary metadata string as UTF-8, falling
@@ -402,9 +494,11 @@ type xmpListItem struct {
 	text string
 }
 
-// parseXmpAttribution reads dc:creator, dc:rights and photoshop:Credit from an
-// XMP packet. Other properties are ignored even when the source packet holds
-// them: the output XMP is rebuilt from these values.
+// parseXmpAttribution reads the attribution properties from an XMP packet.
+// Both element and RDF attribute serializations are accepted, and names are
+// matched by namespace URI rather than by prefix. Other properties are ignored
+// even when the source packet holds them: the output XMP is rebuilt from these
+// values.
 func parseXmpAttribution(raw []byte) attribution {
 	var out attribution
 	if len(raw) == 0 || len(raw) > maxAttributionInputBytes {
@@ -413,18 +507,57 @@ func parseXmpAttribution(raw []byte) attribution {
 	decoder := xml.NewDecoder(bytes.NewReader(raw))
 	decoder.Strict = false
 	var (
-		depth       int
-		property    string
-		propertyAt  int
-		liAt        int
-		liLang      string
-		liText      strings.Builder
-		directText  strings.Builder
-		listItems   []xmpListItem
-		attrAuthors []string
-		attrRights  string
-		attrCredit  string
+		depth         int
+		property      string
+		propertyAt    int
+		propertySkip  int
+		liAt          int
+		liLang        string
+		liText        strings.Builder
+		directText    strings.Builder
+		listItems     []xmpListItem
+		attrAuthors   []string
+		attrRights    string
+		attrCredit    string
+		attrStatement string
+		attrSource    string
+
+		licensorActive    bool
+		licensorDepth     int
+		licensorItemDepth int
+		licensorSkip      int
+		licensorCurrent   *attributionLicensor
+		licensorField     string
+		licensorFieldAt   int
+		licensorFieldRes  string
+		licensorFieldText strings.Builder
 	)
+	flushLicensor := func() {
+		if licensorCurrent != nil {
+			out.Licensors = appendUniqueLicensors(out.Licensors, *licensorCurrent)
+			licensorCurrent = nil
+		}
+	}
+	captureLicensorAttrs := func(attrs []xml.Attr) {
+		if licensorCurrent == nil {
+			licensorCurrent = &attributionLicensor{}
+		}
+		for _, attr := range attrs {
+			if attr.Name.Space != plusNamespace {
+				continue
+			}
+			switch attr.Name.Local {
+			case "LicensorName":
+				if licensorCurrent.Name == "" {
+					licensorCurrent.Name = attr.Value
+				}
+			case "LicensorURL":
+				if licensorCurrent.URL == "" {
+					licensorCurrent.URL = attr.Value
+				}
+			}
+		}
+	}
 	finish := func() {
 		switch property {
 		case "authors":
@@ -448,14 +581,32 @@ func parseXmpAttribution(raw []byte) attribution {
 			} else {
 				out.Credit = strings.TrimSpace(directText.String())
 			}
+		case "webStatement":
+			value := strings.TrimSpace(directText.String())
+			if value == "" && len(listItems) > 0 {
+				value = listItems[0].text
+			}
+			if out.WebStatement == "" {
+				out.WebStatement = sanitizeAttributionURL(value)
+			}
+		case "digitalSourceType":
+			value := strings.TrimSpace(directText.String())
+			if value == "" && len(listItems) > 0 {
+				value = listItems[0].text
+			}
+			if out.DigitalSourceType == "" {
+				out.DigitalSourceType = sanitizeDigitalSourceType(value)
+			}
 		}
 		property = ""
 		propertyAt = 0
+		propertySkip = 0
 		liAt = 0
 		listItems = nil
 		liText.Reset()
 		directText.Reset()
 	}
+parse:
 	for {
 		token, err := decoder.Token()
 		if err == io.EOF || err != nil {
@@ -464,39 +615,156 @@ func parseXmpAttribution(raw []byte) attribution {
 		switch v := token.(type) {
 		case xml.StartElement:
 			depth++
-			if property == "" {
-				if kind := xmpPropertyKind(v.Name); kind != "" {
-					property = kind
-					propertyAt = depth
-				} else if v.Name.Space == rdfNamespace && v.Name.Local == "Description" {
+			if depth > maxXmpDepth {
+				break parse
+			}
+			if licensorActive {
+				if licensorSkip > 0 {
+					continue
+				}
+				switch {
+				case v.Name.Space == rdfNamespace && v.Name.Local == "li":
+					if licensorItemDepth > 0 && depth > licensorItemDepth {
+						licensorSkip = depth
+						continue
+					}
+					if licensorCurrent != nil && (licensorCurrent.Name != "" || licensorCurrent.URL != "") {
+						flushLicensor()
+					}
+					licensorItemDepth = depth
+					captureLicensorAttrs(v.Attr)
+				case v.Name.Space == rdfNamespace && v.Name.Local == "Description":
+					if licensorItemDepth == 0 || depth <= licensorItemDepth {
+						if licensorCurrent != nil && (licensorCurrent.Name != "" || licensorCurrent.URL != "") {
+							flushLicensor()
+						}
+						licensorItemDepth = depth
+					}
+					captureLicensorAttrs(v.Attr)
+				case v.Name.Space == plusNamespace && (v.Name.Local == "LicensorName" || v.Name.Local == "LicensorURL"):
+					if licensorField != "" {
+						licensorSkip = depth
+						continue
+					}
+					licensorField = v.Name.Local
+					licensorFieldAt = depth
+					licensorFieldRes = ""
+					licensorFieldText.Reset()
 					for _, attr := range v.Attr {
-						switch {
-						case attr.Name.Space == dcNamespace && attr.Name.Local == "creator":
-							if len(attrAuthors) < maxAttributionAuthors {
-								attrAuthors = append(attrAuthors, attr.Value)
-							}
-						case attr.Name.Space == dcNamespace && attr.Name.Local == "rights":
-							if attrRights == "" {
-								attrRights = attr.Value
-							}
-						case attr.Name.Space == photoshopNamespace && attr.Name.Local == "Credit":
-							if attrCredit == "" {
-								attrCredit = attr.Value
-							}
+						if attr.Name.Space == rdfNamespace && attr.Name.Local == "resource" {
+							licensorFieldRes = attr.Value
 						}
 					}
+				case v.Name.Space == rdfNamespace && (v.Name.Local == "Bag" || v.Name.Local == "Seq" || v.Name.Local == "Alt"):
+					// Wrapper around rdf:li items.
+				default:
+					// Any other property inside plus:Licensor is not on the
+					// whitelist; skip its whole subtree.
+					licensorSkip = depth
 				}
-			} else if v.Name.Space == rdfNamespace && v.Name.Local == "li" && liAt == 0 {
-				liAt = depth
-				liLang = ""
-				for _, attr := range v.Attr {
-					if attr.Name.Local == "lang" {
-						liLang = attr.Value
+				continue
+			}
+			if property != "" {
+				if propertySkip > 0 {
+					continue
+				}
+				if v.Name.Space == rdfNamespace && v.Name.Local == "li" {
+					if liAt > 0 {
+						propertySkip = depth
+						continue
 					}
+					liAt = depth
+					liLang = ""
+					for _, attr := range v.Attr {
+						if isXMLLang(attr.Name) {
+							liLang = attr.Value
+						}
+					}
+					continue
+				}
+				if property == "authors" || property == "rights" {
+					if v.Name.Space == rdfNamespace && (v.Name.Local == "Bag" || v.Name.Local == "Seq" || v.Name.Local == "Alt") {
+						continue
+					}
+				}
+				propertySkip = depth
+				continue
+			}
+			if v.Name.Space == plusNamespace && v.Name.Local == "Licensor" {
+				licensorActive = true
+				licensorDepth = depth
+				licensorItemDepth = 0
+				licensorSkip = 0
+				licensorCurrent = &attributionLicensor{}
+				captureLicensorAttrs(v.Attr)
+				continue
+			}
+			if kind := xmpPropertyKind(v.Name); kind != "" {
+				property = kind
+				propertyAt = depth
+				propertySkip = 0
+				liAt = 0
+				listItems = nil
+				liText.Reset()
+				directText.Reset()
+				for _, attr := range v.Attr {
+					if attr.Name.Space == rdfNamespace && attr.Name.Local == "resource" {
+						directText.WriteString(attr.Value)
+					}
+				}
+				continue
+			}
+			if v.Name.Space == rdfNamespace && v.Name.Local == "Description" {
+				var descLicensor *attributionLicensor
+				for _, attr := range v.Attr {
+					switch {
+					case attr.Name.Space == dcNamespace && attr.Name.Local == "creator":
+						if len(attrAuthors) < maxAttributionAuthors {
+							attrAuthors = append(attrAuthors, attr.Value)
+						}
+					case attr.Name.Space == dcNamespace && attr.Name.Local == "rights":
+						if attrRights == "" {
+							attrRights = attr.Value
+						}
+					case attr.Name.Space == photoshopNamespace && attr.Name.Local == "Credit":
+						if attrCredit == "" {
+							attrCredit = attr.Value
+						}
+					case attr.Name.Space == xmpRightsNamespace && attr.Name.Local == "WebStatement":
+						if attrStatement == "" {
+							attrStatement = attr.Value
+						}
+					case attr.Name.Space == iptcExtNamespace && attr.Name.Local == "DigitalSourceType":
+						if attrSource == "" {
+							attrSource = attr.Value
+						}
+					case attr.Name.Space == plusNamespace && attr.Name.Local == "LicensorName":
+						if descLicensor == nil {
+							descLicensor = &attributionLicensor{}
+						}
+						descLicensor.Name = attr.Value
+					case attr.Name.Space == plusNamespace && attr.Name.Local == "LicensorURL":
+						if descLicensor == nil {
+							descLicensor = &attributionLicensor{}
+						}
+						descLicensor.URL = attr.Value
+					}
+				}
+				if descLicensor != nil {
+					out.Licensors = appendUniqueLicensors(out.Licensors, *descLicensor)
 				}
 			}
 		case xml.CharData:
+			if licensorActive {
+				if licensorSkip == 0 && licensorField != "" {
+					licensorFieldText.Write(v)
+				}
+				continue
+			}
 			if property != "" {
+				if propertySkip > 0 {
+					continue
+				}
 				if liAt > 0 {
 					liText.Write(v)
 				} else {
@@ -504,7 +772,55 @@ func parseXmpAttribution(raw []byte) attribution {
 				}
 			}
 		case xml.EndElement:
+			if licensorActive {
+				if licensorSkip > 0 {
+					if depth == licensorSkip {
+						licensorSkip = 0
+					}
+					depth--
+					continue
+				}
+				if licensorField != "" && depth == licensorFieldAt {
+					value := strings.TrimSpace(licensorFieldText.String())
+					if value == "" {
+						value = licensorFieldRes
+					}
+					if licensorCurrent == nil {
+						licensorCurrent = &attributionLicensor{}
+					}
+					switch licensorField {
+					case "LicensorName":
+						licensorCurrent.Name = value
+					case "LicensorURL":
+						licensorCurrent.URL = value
+					}
+					licensorField = ""
+					licensorFieldAt = 0
+					licensorFieldRes = ""
+					licensorFieldText.Reset()
+				}
+				if licensorItemDepth > 0 && depth == licensorItemDepth {
+					flushLicensor()
+					licensorItemDepth = 0
+				}
+				if depth == licensorDepth {
+					flushLicensor()
+					licensorActive = false
+					licensorDepth = 0
+					licensorItemDepth = 0
+					licensorSkip = 0
+				}
+				depth--
+				continue
+			}
 			if property != "" {
+				if propertySkip > 0 {
+					if depth == propertySkip {
+						propertySkip = 0
+					}
+					depth--
+					continue
+				}
 				if liAt > 0 && depth == liAt {
 					listItems = append(listItems, xmpListItem{
 						lang: liLang,
@@ -529,7 +845,17 @@ func parseXmpAttribution(raw []byte) attribution {
 	if out.Credit == "" {
 		out.Credit = attrCredit
 	}
+	if out.WebStatement == "" {
+		out.WebStatement = sanitizeAttributionURL(attrStatement)
+	}
+	if out.DigitalSourceType == "" {
+		out.DigitalSourceType = sanitizeDigitalSourceType(attrSource)
+	}
 	return out
+}
+
+func isXMLLang(name xml.Name) bool {
+	return name.Local == "lang" && (name.Space == xmlNamespace || name.Space == "xml")
 }
 
 func xmpPropertyKind(name xml.Name) string {
@@ -544,6 +870,14 @@ func xmpPropertyKind(name xml.Name) string {
 	case photoshopNamespace:
 		if name.Local == "Credit" {
 			return "credit"
+		}
+	case xmpRightsNamespace:
+		if name.Local == "WebStatement" {
+			return "webStatement"
+		}
+	case iptcExtNamespace:
+		if name.Local == "DigitalSourceType" {
+			return "digitalSourceType"
 		}
 	}
 	return ""
@@ -570,8 +904,8 @@ func removeAttributionFields(img *vips.Image) {
 	for _, field := range img.GetFields() {
 		switch {
 		case field == "exif-data", field == "xmp-data", field == "iptc-data",
-			field == "ipct-data", field == "jpeg-thumbnail-data", field == "orientation",
-			field == "xml":
+			field == "ipct-data", field == "photoshop-data", field == "image-description",
+			field == "jpeg-thumbnail-data", field == "orientation", field == "xml":
 			img.RemoveField(field)
 		case strings.HasPrefix(field, "exif-"),
 			strings.HasPrefix(field, "iptc-"),
@@ -650,15 +984,44 @@ func buildAttributionExif(a attribution) []byte {
 }
 
 func buildAttributionXmp(a attribution) []byte {
-	if len(a.Authors) == 0 && a.Credit == "" && a.Copyright == "" {
+	licensors := appendUniqueLicensors(nil, a.Licensors...)
+	webStatement := sanitizeAttributionURL(a.WebStatement)
+	digitalSourceType := sanitizeDigitalSourceType(a.DigitalSourceType)
+	if len(a.Authors) == 0 && a.Credit == "" && a.Copyright == "" &&
+		len(licensors) == 0 && webStatement == "" && digitalSourceType == "" {
 		return nil
 	}
 	var b strings.Builder
 	b.WriteString("<?xpacket begin=\"\uFEFF\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>")
 	b.WriteString("<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">")
 	b.WriteString("<rdf:RDF xmlns:rdf=\"" + rdfNamespace + "\">")
-	b.WriteString("<rdf:Description rdf:about=\"\" xmlns:dc=\"" + dcNamespace +
-		"\" xmlns:photoshop=\"" + photoshopNamespace + "\">")
+	b.WriteString("<rdf:Description rdf:about=\"\"")
+	if len(a.Authors) > 0 || a.Copyright != "" {
+		b.WriteString(" xmlns:dc=\"" + dcNamespace + "\"")
+	}
+	if a.Credit != "" {
+		b.WriteString(" xmlns:photoshop=\"" + photoshopNamespace + "\"")
+	}
+	if len(licensors) > 0 {
+		b.WriteString(" xmlns:plus=\"" + plusNamespace + "\"")
+	}
+	if webStatement != "" {
+		b.WriteString(" xmlns:xmpRights=\"" + xmpRightsNamespace + "\"")
+	}
+	if digitalSourceType != "" {
+		b.WriteString(" xmlns:Iptc4xmpExt=\"" + iptcExtNamespace + "\"")
+	}
+	if webStatement != "" {
+		b.WriteString(" xmpRights:WebStatement=\"")
+		writeAttributionXMLText(&b, webStatement)
+		b.WriteString("\"")
+	}
+	if digitalSourceType != "" {
+		b.WriteString(" Iptc4xmpExt:DigitalSourceType=\"")
+		writeAttributionXMLText(&b, digitalSourceType)
+		b.WriteString("\"")
+	}
+	b.WriteString(">")
 	if len(a.Authors) > 0 {
 		b.WriteString("<dc:creator><rdf:Seq>")
 		for _, author := range a.Authors {
@@ -677,6 +1040,24 @@ func buildAttributionXmp(a attribution) []byte {
 		b.WriteString("<photoshop:Credit>")
 		writeAttributionXMLText(&b, a.Credit)
 		b.WriteString("</photoshop:Credit>")
+	}
+	if len(licensors) > 0 {
+		b.WriteString("<plus:Licensor><rdf:Seq>")
+		for _, licensor := range licensors {
+			b.WriteString("<rdf:li rdf:parseType=\"Resource\">")
+			if licensor.Name != "" {
+				b.WriteString("<plus:LicensorName>")
+				writeAttributionXMLText(&b, licensor.Name)
+				b.WriteString("</plus:LicensorName>")
+			}
+			if licensor.URL != "" {
+				b.WriteString("<plus:LicensorURL>")
+				writeAttributionXMLText(&b, licensor.URL)
+				b.WriteString("</plus:LicensorURL>")
+			}
+			b.WriteString("</rdf:li>")
+		}
+		b.WriteString("</rdf:Seq></plus:Licensor>")
 	}
 	b.WriteString("</rdf:Description></rdf:RDF></x:xmpmeta><?xpacket end=\"w\"?>")
 	return []byte(b.String())

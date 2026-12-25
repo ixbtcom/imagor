@@ -322,11 +322,18 @@ VIPS_CACHE_FORMAT=pixel      # Cache format: pixel (default), png (lossless), we
 
 `VIPS_KEEP_ATTRIBUTION` keeps only attribution metadata and implies stripping every other
 field. The kept fields are EXIF `Artist` and `Copyright`, IPTC `By-line`, `Credit` and
-`Copyright Notice`, and XMP `dc:creator`, `dc:rights` and `photoshop:Credit`. They are rebuilt
-from a whitelist: GPS, serial numbers, exposure data, the EXIF thumbnail, MakerNote and any
-other source property are not copied, including properties inside XMP and IPTC. Each value is
-bounded and at most 16 authors are kept, so a damaged or very large source block does not fail
-the image or make a small thumbnail huge.
+`Copyright Notice`, and XMP `dc:creator`, `dc:rights`, `photoshop:Credit`, `plus:Licensor`
+(`plus:LicensorName` and `plus:LicensorURL` only), `xmpRights:WebStatement` and
+`Iptc4xmpExt:DigitalSourceType`. They are rebuilt from a whitelist: GPS, serial numbers,
+exposure data, the EXIF thumbnail, MakerNote, licensor email, phone, address and ID, and any
+other source property are not copied, including properties inside XMP and IPTC. XMP properties
+are read both as elements and as RDF attributes, matched by namespace URI rather than by
+prefix. `plus:LicensorURL` and `xmpRights:WebStatement` are kept only when they are absolute
+`http`/`https` links; `Iptc4xmpExt:DigitalSourceType` is kept only when it is a URI from the
+IPTC `digitalsourcetype` vocabulary. Each value is bounded to 1024 bytes and at most 16
+authors and 3 licensors are kept, so a damaged or very large source block does not fail the
+image or make a small thumbnail huge. Empty EXIF `Artist` and `Copyright` tags do not produce
+any output text.
 
 An explicit `strip_metadata()` or `strip_exif()` filter in the URL still removes the
 attribution fields. `raw()` requests and pass-through responses serve the source bytes without

@@ -1,13 +1,16 @@
 package vipsconfig
 
 import (
+	"context"
 	"testing"
 
 	"github.com/cshum/imagor"
 	"github.com/cshum/imagor/config"
+	"github.com/cshum/imagor/imagorpath"
 	"github.com/cshum/imagor/processor/vipsprocessor"
 	"github.com/cshum/vipsgen/v2/vips818"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestWithVips(t *testing.T) {
@@ -40,6 +43,23 @@ func TestWithVipsKeepAttribution(t *testing.T) {
 	app := srv.App.(*imagor.Imagor)
 	processor := app.Processors[0].(*vipsprocessor.Processor)
 	assert.True(t, processor.KeepAttribution)
+}
+
+func TestWithVipsKeepAttributionEnv(t *testing.T) {
+	t.Setenv("VIPS_STRIP_METADATA", "1")
+	t.Setenv("VIPS_KEEP_ATTRIBUTION", "1")
+	srv := config.CreateServer(nil, WithVips)
+	app := srv.App.(*imagor.Imagor)
+	processor := app.Processors[0].(*vipsprocessor.Processor)
+	blob := imagor.NewBlobFromFile("../../testdata/attribution/full.jpg")
+	out, err := processor.Process(context.Background(), blob, imagorpath.Parse("fit-in/100x100/filters:format(jpeg)/full.jpg"), nil)
+	require.NoError(t, err)
+	data, err := out.ReadAll()
+	require.NoError(t, err)
+	assert.Contains(t, string(data), "Synthetic Author")
+	assert.Contains(t, string(data), "https://rights.example/statement")
+	assert.NotContains(t, string(data), "SERIAL-123456")
+	assert.NotContains(t, string(data), "SENSITIVE")
 }
 
 func TestWithVipsCacheFormat(t *testing.T) {

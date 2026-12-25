@@ -55,7 +55,7 @@ func WithVips(fs *flag.FlagSet, cb func() (*zap.Logger, bool)) imagor.Option {
 		vipsStripMetadata = fs.Bool("vips-strip-metadata", false,
 			"VIPS strips all metadata from the resulting image")
 		vipsKeepAttribution = fs.Bool("vips-keep-attribution", false,
-			"VIPS strips all metadata except attribution (EXIF Artist and Copyright, IPTC By-line, Credit and Copyright Notice, XMP dc:creator, dc:rights and photoshop:Credit). Implies vips-strip-metadata")
+			"VIPS strips all metadata except attribution (EXIF Artist and Copyright, IPTC By-line, Credit and Copyright Notice, XMP dc:creator, dc:rights, photoshop:Credit, plus:LicensorName, plus:LicensorURL, xmpRights:WebStatement and Iptc4xmpExt:DigitalSourceType). Implies vips-strip-metadata")
 		vipsUnlimited = fs.Bool("vips-unlimited", false,
 			"VIPS bypass image max resolution check and remove all denial of service limits")
 		vipsCacheSize = fs.Int64("vips-cache-size", 0,

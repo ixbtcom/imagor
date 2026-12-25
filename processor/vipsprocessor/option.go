@@ -85,9 +85,11 @@ func WithStripMetadata(enabled bool) Option {
 
 // WithKeepAttribution keeps only attribution metadata while stripping the
 // rest: EXIF Artist and Copyright, IPTC By-line, Credit and Copyright Notice,
-// and XMP dc:creator, dc:rights and photoshop:Credit. Enabling it implies
-// stripping all other metadata. An explicit strip_metadata() or strip_exif()
-// filter in the URL still removes the attribution too.
+// and XMP dc:creator, dc:rights, photoshop:Credit, plus:LicensorName,
+// plus:LicensorURL, xmpRights:WebStatement and Iptc4xmpExt:DigitalSourceType.
+// Enabling it implies stripping all other metadata. An explicit
+// strip_metadata() or strip_exif() filter in the URL still removes the
+// attribution too.
 func WithKeepAttribution(enabled bool) Option {
 	return func(v *Processor) {
 		v.KeepAttribution = enabled

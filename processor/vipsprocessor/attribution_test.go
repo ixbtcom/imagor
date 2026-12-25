@@ -25,17 +25,28 @@ import (
 // properties.
 
 const (
-	xmpNS  = "http://purl.org/dc/elements/1.1/"
-	rdfNS  = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
-	psNS   = "http://ns.adobe.com/photoshop/1.0/"
-	xmlNS  = "http://www.w3.org/XML/1998/namespace"
-	exifNS = "http://ns.adobe.com/exif/1.0/"
+	xmpNS       = "http://purl.org/dc/elements/1.1/"
+	rdfNS       = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+	psNS        = "http://ns.adobe.com/photoshop/1.0/"
+	xmlNS       = "http://www.w3.org/XML/1998/namespace"
+	exifNS      = "http://ns.adobe.com/exif/1.0/"
+	plusNS      = "http://ns.useplus.org/ldf/xmp/1.0/"
+	xmpRightsNS = "http://ns.adobe.com/xap/1.0/rights/"
+	iptcExtNS   = "http://iptc.org/std/Iptc4xmpExt/2008-02-29/"
 )
 
+type testLicensor struct {
+	name string
+	url  string
+}
+
 type wantAttribution struct {
-	authors   []string
-	credit    string
-	copyright string
+	authors           []string
+	credit            string
+	copyright         string
+	licensors         []testLicensor
+	webStatement      string
+	digitalSourceType string
 }
 
 var (
@@ -43,11 +54,34 @@ var (
 		authors:   []string{"Synthetic Author", "Second Author"},
 		credit:    "Synthetic Credit",
 		copyright: "(c) 2026 Synthetic Press",
+		licensors: []testLicensor{{
+			name: "Synthetic Licensor",
+			url:  "https://license.example/terms",
+		}},
+		webStatement:      "https://rights.example/statement",
+		digitalSourceType: "http://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia",
 	}
 	wantCyrillic = wantAttribution{
 		authors:   []string{"Иван Автор", "Мария & <Соавтор>"},
 		credit:    "Отдел «Медиа» & <тест>",
 		copyright: "© 2026 Издание & Ко <права>",
+		licensors: []testLicensor{{
+			name: "ООО «Права» & <Ко>",
+			url:  "https://license.example/terms?a=1&b=2",
+		}},
+		webStatement:      "https://rights.example/statement?x=1&y=2",
+		digitalSourceType: "http://cv.iptc.org/newscodes/digitalsourcetype/humanEdits",
+	}
+	wantAttribute = wantAttribution{
+		authors:   []string{"Attribute Author", "Synthetic Author", "Second Author"},
+		credit:    "Attribute Credit",
+		copyright: "Attribute Rights",
+		licensors: []testLicensor{{
+			name: "Attribute Licensor",
+			url:  "https://license.example/attribute",
+		}},
+		webStatement:      "https://rights.example/attribute",
+		digitalSourceType: "http://cv.iptc.org/newscodes/digitalsourcetype/digitalCapture",
 	}
 )
 
@@ -364,10 +398,78 @@ func parseTestXML(t *testing.T, data []byte) *testXMLNode {
 }
 
 type testXMPInfo struct {
-	creators  []string
-	rights    string
-	credit    string
-	forbidden []string
+	creators          []string
+	rights            string
+	credit            string
+	licensors         []testLicensor
+	webStatement      string
+	digitalSourceType string
+	forbidden         []string
+}
+
+func extractTestLicensors(root *testXMLNode) []testLicensor {
+	var out []testLicensor
+	var collectItem func(n *testXMLNode, item *testLicensor)
+	collectItem = func(n *testXMLNode, item *testLicensor) {
+		for _, a := range n.Attrs {
+			if a.Name.Space == plusNS && a.Name.Local == "LicensorName" {
+				if v := strings.TrimSpace(a.Value); v != "" {
+					item.name = v
+				}
+			}
+			if a.Name.Space == plusNS && a.Name.Local == "LicensorURL" {
+				if v := strings.TrimSpace(a.Value); v != "" {
+					item.url = v
+				}
+			}
+		}
+		if n.Name.Space == plusNS && n.Name.Local == "LicensorName" {
+			if v := strings.TrimSpace(n.Text); v != "" {
+				item.name = v
+			}
+		}
+		if n.Name.Space == plusNS && n.Name.Local == "LicensorURL" {
+			if v := strings.TrimSpace(n.Text); v != "" {
+				item.url = v
+			}
+		}
+		for _, child := range n.Children {
+			collectItem(child, item)
+		}
+	}
+	var find func(n *testXMLNode)
+	find = func(n *testXMLNode) {
+		if n.Name.Space == plusNS && n.Name.Local == "Licensor" {
+			var items []*testXMLNode
+			var collectLi func(child *testXMLNode)
+			collectLi = func(child *testXMLNode) {
+				if child.Name.Space == rdfNS && child.Name.Local == "li" {
+					items = append(items, child)
+					return
+				}
+				for _, sub := range child.Children {
+					collectLi(sub)
+				}
+			}
+			collectLi(n)
+			if len(items) == 0 {
+				items = []*testXMLNode{n}
+			}
+			for _, item := range items {
+				var l testLicensor
+				collectItem(item, &l)
+				if l.name != "" || l.url != "" {
+					out = append(out, l)
+				}
+			}
+			return
+		}
+		for _, child := range n.Children {
+			find(child)
+		}
+	}
+	find(root)
+	return out
 }
 
 func parseTestXMP(t *testing.T, data []byte) testXMPInfo {
@@ -395,6 +497,20 @@ func parseTestXMP(t *testing.T, data []byte) testXMPInfo {
 			if n.Name.Local != "Credit" {
 				info.forbidden = append(info.forbidden, "element photoshop:"+n.Name.Local)
 			}
+		case plusNS:
+			switch n.Name.Local {
+			case "Licensor", "LicensorName", "LicensorURL":
+			default:
+				info.forbidden = append(info.forbidden, "element plus:"+n.Name.Local)
+			}
+		case xmpRightsNS:
+			if n.Name.Local != "WebStatement" {
+				info.forbidden = append(info.forbidden, "element xmpRights:"+n.Name.Local)
+			}
+		case iptcExtNS:
+			if n.Name.Local != "DigitalSourceType" {
+				info.forbidden = append(info.forbidden, "element Iptc4xmpExt:"+n.Name.Local)
+			}
 		default:
 			info.forbidden = append(info.forbidden, "element "+n.Name.Space+":"+n.Name.Local)
 		}
@@ -406,25 +522,41 @@ func parseTestXMP(t *testing.T, data []byte) testXMPInfo {
 			if isDescription && a.Name.Space == rdfNS && a.Name.Local == "about" {
 				continue
 			}
+			if n.Name.Space == rdfNS && n.Name.Local == "li" && a.Name.Space == rdfNS && a.Name.Local == "parseType" {
+				continue
+			}
 			if n.Name.Space == rdfNS && n.Name.Local == "li" && a.Name.Local == "lang" &&
 				(a.Name.Space == "xml" || a.Name.Space == xmlNS) {
 				continue
 			}
-			info.forbidden = append(info.forbidden, fmt.Sprintf("attribute %s:%s on %s", a.Name.Space, a.Name.Local, n.Name.Local))
-		}
-		if isDescription {
-			for _, a := range n.Attrs {
-				switch {
-				case a.Name.Space == xmpNS && a.Name.Local == "creator":
-					info.creators = append(info.creators, strings.TrimSpace(a.Value))
-				case a.Name.Space == xmpNS && a.Name.Local == "rights":
-					info.rights = strings.TrimSpace(a.Value)
-				case a.Name.Space == psNS && a.Name.Local == "Credit":
-					info.credit = strings.TrimSpace(a.Value)
-				case a.Name.Space == exifNS:
-					info.forbidden = append(info.forbidden, "attribute exif:"+a.Name.Local)
-				}
+			if a.Name.Space == plusNS && (a.Name.Local == "LicensorName" || a.Name.Local == "LicensorURL") {
+				continue
 			}
+			if isDescription && a.Name.Space == xmpRightsNS && a.Name.Local == "WebStatement" {
+				info.webStatement = strings.TrimSpace(a.Value)
+				continue
+			}
+			if isDescription && a.Name.Space == iptcExtNS && a.Name.Local == "DigitalSourceType" {
+				info.digitalSourceType = strings.TrimSpace(a.Value)
+				continue
+			}
+			if isDescription && a.Name.Space == xmpNS && a.Name.Local == "creator" {
+				info.creators = append(info.creators, strings.TrimSpace(a.Value))
+				continue
+			}
+			if isDescription && a.Name.Space == xmpNS && a.Name.Local == "rights" {
+				info.rights = strings.TrimSpace(a.Value)
+				continue
+			}
+			if isDescription && a.Name.Space == psNS && a.Name.Local == "Credit" {
+				info.credit = strings.TrimSpace(a.Value)
+				continue
+			}
+			if a.Name.Space == exifNS {
+				info.forbidden = append(info.forbidden, "attribute exif:"+a.Name.Local)
+				continue
+			}
+			info.forbidden = append(info.forbidden, fmt.Sprintf("attribute %s:%s on %s", a.Name.Space, a.Name.Local, n.Name.Local))
 		}
 		switch {
 		case n.Name.Space == xmpNS && n.Name.Local == "creator":
@@ -490,12 +622,17 @@ func parseTestXMP(t *testing.T, data []byte) testXMPInfo {
 			}
 		case n.Name.Space == psNS && n.Name.Local == "Credit":
 			info.credit = strings.TrimSpace(n.Text)
+		case n.Name.Space == xmpRightsNS && n.Name.Local == "WebStatement":
+			info.webStatement = strings.TrimSpace(n.Text)
+		case n.Name.Space == iptcExtNS && n.Name.Local == "DigitalSourceType":
+			info.digitalSourceType = strings.TrimSpace(n.Text)
 		}
 		for _, child := range n.Children {
 			walk(child, isDescription)
 		}
 	}
 	walk(root, false)
+	info.licensors = extractTestLicensors(root)
 	return info
 }
 
@@ -591,6 +728,8 @@ func assertNoForbiddenBytes(t *testing.T, data []byte) {
 		"Sensitive City",
 		"Sensitive Object",
 		"Sensitive Caption",
+		"Sensitive Address",
+		"Sensitive Person",
 	} {
 		assert.False(t, bytes.Contains(data, []byte(marker)), "output leaked %q", marker)
 	}
@@ -619,9 +758,18 @@ func verifyAttributionOutput(t *testing.T, format string, data []byte, want want
 		assert.Equal(t, want.authors, info.creators)
 		assert.Equal(t, want.rightsOrEmpty(), info.rights)
 		assert.Equal(t, want.credit, info.credit)
-		for _, v := range append(append([]string{}, info.creators...), info.rights, info.credit) {
+		assert.Equal(t, want.licensors, info.licensors)
+		assert.Equal(t, want.webStatement, info.webStatement)
+		assert.Equal(t, want.digitalSourceType, info.digitalSourceType)
+		for _, v := range append(append([]string{}, info.creators...), info.rights, info.credit, info.webStatement, info.digitalSourceType) {
 			assert.True(t, utf8.ValidString(v))
 			assert.LessOrEqual(t, len(v), maxAttributionFieldBytes)
+		}
+		for _, licensor := range info.licensors {
+			assert.True(t, utf8.ValidString(licensor.name))
+			assert.True(t, utf8.ValidString(licensor.url))
+			assert.LessOrEqual(t, len(licensor.name), maxAttributionFieldBytes)
+			assert.LessOrEqual(t, len(licensor.url), maxAttributionFieldBytes)
 		}
 	}
 	switch format {
@@ -1062,4 +1210,248 @@ func TestKeepAttributionOption(t *testing.T) {
 	assert.True(t, v.KeepAttribution)
 	v2 := NewProcessor()
 	assert.False(t, v2.KeepAttribution)
+}
+
+func TestKeepAttributionEmptyExifArtistCopyright(t *testing.T) {
+	out := renderAttributionFixture(t, keepAttributionOptions(), "empty-artist.jpg", "fit-in/100x100/empty-artist.jpg")
+	for _, marker := range []string{"[None]", "Photographer", "Editor", "ASCII", "components"} {
+		assert.False(t, bytes.Contains(out, []byte(marker)), "output leaked libvips service text %q", marker)
+	}
+	meta := collectTestJPEG(t, out)
+	assert.Equal(t, 0, meta.exifCount, "empty Artist/Copyright must not create EXIF")
+	assert.Equal(t, 0, meta.xmpCount, "empty Artist/Copyright must not create XMP")
+	assert.Equal(t, 0, meta.iptcCount, "empty Artist/Copyright must not create IPTC")
+}
+
+func TestExtractAttributionEmptyExif(t *testing.T) {
+	img, err := vips.NewImageFromFile(attributionFixturePath("empty-artist.jpg"), nil)
+	require.NoError(t, err)
+	defer img.Close()
+	got := extractAttribution(img)
+	assert.Empty(t, got.Authors)
+	assert.Empty(t, got.Credit)
+	assert.Empty(t, got.Copyright)
+	assert.Empty(t, got.Licensors)
+	assert.Empty(t, got.WebStatement)
+	assert.Empty(t, got.DigitalSourceType)
+}
+
+func TestKeepAttributionAttributeFormFixture(t *testing.T) {
+	for _, format := range []string{"jpeg", "webp", "avif"} {
+		t.Run(format, func(t *testing.T) {
+			out := renderAttributionFixture(t, keepAttributionOptions(), "attributes.jpg", testPath(format, "attributes.jpg"))
+			verifyAttributionOutput(t, format, out, wantAttribute)
+		})
+	}
+}
+
+func TestKeepAttributionCropPaths(t *testing.T) {
+	cases := []struct {
+		name string
+		path string
+	}{
+		{"manual crop", "10x5:50x40/32x24/filters:format(%s)/full.jpg"},
+		{"manual crop with fit-in", "10x5:50x40/fit-in/32x32/filters:format(%s)/full.jpg"},
+		{"manual crop with fit-in and resize", "10x5:50x40/fit-in/32x32/16x12/filters:format(%s)/full.jpg"},
+		{"fit-in with percentage coordinates", "0.1x0.1:0.8x0.8/fit-in/32x32/filters:format(%s)/full.jpg"},
+		{"smart crop", "32x24/smart/filters:format(%s)/full.jpg"},
+	}
+	for _, tc := range cases {
+		for _, format := range []string{"jpeg", "webp", "avif"} {
+			t.Run(tc.name+"/"+format, func(t *testing.T) {
+				out := renderAttributionFixture(t, keepAttributionOptions(), "full.jpg", fmt.Sprintf(tc.path, format))
+				verifyAttributionOutput(t, format, out, wantFull)
+			})
+		}
+	}
+}
+
+func TestAttributionURLSanitization(t *testing.T) {
+	for _, tt := range []struct {
+		in   string
+		want string
+	}{
+		{"https://example.com/a?x=1&y=2", "https://example.com/a?x=1&y=2"},
+		{"HTTP://example.com/path", "HTTP://example.com/path"},
+		{" http://example.com/ ", "http://example.com/"},
+		{"ftp://example.com/a", ""},
+		{"javascript:alert(1)", ""},
+		{"//example.com/a", ""},
+		{"/relative", ""},
+		{"http://user:pass@example.com/a", ""},
+		{"http://example.com/a b", ""},
+		{"http://", ""},
+		{"", ""},
+	} {
+		assert.Equal(t, tt.want, sanitizeAttributionURL(tt.in), "url %q", tt.in)
+	}
+	for _, tt := range []struct {
+		in   string
+		want string
+	}{
+		{"http://cv.iptc.org/newscodes/digitalsourcetype/digitalCapture", "http://cv.iptc.org/newscodes/digitalsourcetype/digitalCapture"},
+		{"https://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia", "https://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia"},
+		{"http://cv.iptc.org/newscodes/digitalsourcetype/", ""},
+		{"http://cv.iptc.org/newscodes/digitalsourcetype", ""},
+		{"http://cv.iptc.org/newscodes/digitalsourcetype/x?y=1", ""},
+		{"http://cv.iptc.org/newscodes/digitalsourcetype/x#frag", ""},
+		{"http://example.com/newscodes/digitalsourcetype/x", ""},
+		{"http://cv.iptc.org/other/x", ""},
+		{"not a uri", ""},
+		{"ftp://cv.iptc.org/newscodes/digitalsourcetype/x", ""},
+	} {
+		assert.Equal(t, tt.want, sanitizeDigitalSourceType(tt.in), "source type %q", tt.in)
+	}
+}
+
+func TestParseXmpAttributionNewFields(t *testing.T) {
+	t.Run("element form with arbitrary prefixes", func(t *testing.T) {
+		raw := `<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>` +
+			`<xx:xmpmeta xmlns:xx="adobe:ns:meta/"><rr:RDF xmlns:rr="` + rdfNS + `">` +
+			`<rr:Description rr:about="" xmlns:d="` + xmpNS + `" xmlns:ph="` + psNS +
+			`" xmlns:xr="` + xmpRightsNS + `" xmlns:ie="` + iptcExtNS + `" xmlns:pl="` + plusNS +
+			`" xmlns:fake="http://example.com/ns" fake:WebStatement="https://evil.example">` +
+			`<d:creator><rr:Seq><rr:li>Element Author</rr:li></rr:Seq></d:creator>` +
+			`<d:rights><rr:Alt><rr:li xml:lang="x-default">Element Rights</rr:li></rr:Alt></d:rights>` +
+			`<ph:Credit>Element Credit</ph:Credit>` +
+			`<xr:WebStatement>https://rights.example/element</xr:WebStatement>` +
+			`<ie:DigitalSourceType>http://cv.iptc.org/newscodes/digitalsourcetype/digitalCapture</ie:DigitalSourceType>` +
+			`<pl:Licensor><rr:Seq><rr:li rr:parseType="Resource">` +
+			`<pl:LicensorName>Element Licensor</pl:LicensorName>` +
+			`<pl:LicensorURL>https://license.example/element</pl:LicensorURL>` +
+			`<pl:LicensorEmail>secret@example.com</pl:LicensorEmail>` +
+			`<pl:LicensorTelephone1>+70000000000</pl:LicensorTelephone1>` +
+			`<pl:LicensorStreetAddress>1 Secret Street</pl:LicensorStreetAddress>` +
+			`</rr:li></rr:Seq></pl:Licensor>` +
+			`</rr:Description></rr:RDF></xx:xmpmeta>`
+		assert.Equal(t, attribution{
+			Authors:           []string{"Element Author"},
+			Credit:            "Element Credit",
+			Copyright:         "Element Rights",
+			Licensors:         []attributionLicensor{{Name: "Element Licensor", URL: "https://license.example/element"}},
+			WebStatement:      "https://rights.example/element",
+			DigitalSourceType: "http://cv.iptc.org/newscodes/digitalsourcetype/digitalCapture",
+		}, parseXmpAttribution([]byte(raw)))
+	})
+
+	t.Run("rdf attribute form", func(t *testing.T) {
+		raw := `<rdf:RDF xmlns:rdf="` + rdfNS + `"><rdf:Description rdf:about=""` +
+			` xmlns:d="` + xmpNS + `" xmlns:ph="` + psNS + `" xmlns:xr="` + xmpRightsNS +
+			`" xmlns:ie="` + iptcExtNS + `" xmlns:pl="` + plusNS + `"` +
+			` d:creator="Attr Author" d:rights="Attr Rights" ph:Credit="Attr Credit"` +
+			` xr:WebStatement="https://rights.example/attr"` +
+			` ie:DigitalSourceType="http://cv.iptc.org/newscodes/digitalsourcetype/humanEdits"` +
+			` pl:LicensorName="Attr Licensor" pl:LicensorURL="https://license.example/attr"` +
+			` pl:LicensorEmail="secret@example.com" ie:PersonInImage="Secret Person"/>` +
+			`</rdf:RDF>`
+		assert.Equal(t, attribution{
+			Authors:           []string{"Attr Author"},
+			Credit:            "Attr Credit",
+			Copyright:         "Attr Rights",
+			Licensors:         []attributionLicensor{{Name: "Attr Licensor", URL: "https://license.example/attr"}},
+			WebStatement:      "https://rights.example/attr",
+			DigitalSourceType: "http://cv.iptc.org/newscodes/digitalsourcetype/humanEdits",
+		}, parseXmpAttribution([]byte(raw)))
+	})
+
+	t.Run("licensor resource element", func(t *testing.T) {
+		raw := `<rdf:RDF xmlns:rdf="` + rdfNS + `"><rdf:Description rdf:about="" xmlns:pl="` + plusNS + `">` +
+			`<pl:Licensor rdf:parseType="Resource">` +
+			`<pl:LicensorName>Resource Licensor</pl:LicensorName>` +
+			`<pl:LicensorURL>https://license.example/resource</pl:LicensorURL>` +
+			`<pl:LicensorEmail>secret@example.com</pl:LicensorEmail>` +
+			`</pl:Licensor></rdf:Description></rdf:RDF>`
+		assert.Equal(t, []attributionLicensor{{
+			Name: "Resource Licensor",
+			URL:  "https://license.example/resource",
+		}}, parseXmpAttribution([]byte(raw)).Licensors)
+	})
+
+	t.Run("licensor item attributes", func(t *testing.T) {
+		raw := `<rdf:RDF xmlns:rdf="` + rdfNS + `"><rdf:Description rdf:about="" xmlns:pl="` + plusNS + `">` +
+			`<pl:Licensor><rdf:Bag><rdf:li pl:LicensorName="Bag Licensor"` +
+			` pl:LicensorURL="https://license.example/bag" pl:LicensorEmail="secret@example.com"/>` +
+			`</rdf:Bag></pl:Licensor></rdf:Description></rdf:RDF>`
+		assert.Equal(t, []attributionLicensor{{
+			Name: "Bag Licensor",
+			URL:  "https://license.example/bag",
+		}}, parseXmpAttribution([]byte(raw)).Licensors)
+	})
+
+	t.Run("licensor bag is bounded", func(t *testing.T) {
+		var b strings.Builder
+		b.WriteString(`<rdf:RDF xmlns:rdf="` + rdfNS + `"><rdf:Description rdf:about="" xmlns:pl="` + plusNS + `"><pl:Licensor><rdf:Bag>`)
+		for i := range maxAttributionLicensors + 3 {
+			fmt.Fprintf(&b, `<rdf:li rdf:parseType="Resource"><pl:LicensorName>Licensor %d</pl:LicensorName></rdf:li>`, i)
+		}
+		b.WriteString(`</rdf:Bag></pl:Licensor></rdf:Description></rdf:RDF>`)
+		assert.Len(t, parseXmpAttribution([]byte(b.String())).Licensors, maxAttributionLicensors)
+	})
+
+	t.Run("nested ignored properties do not leak", func(t *testing.T) {
+		raw := `<rdf:RDF xmlns:rdf="` + rdfNS + `"><rdf:Description rdf:about=""` +
+			` xmlns:d="` + xmpNS + `" xmlns:pl="` + plusNS + `">` +
+			`<pl:Licensor><rdf:Seq><rdf:li rdf:parseType="Resource">` +
+			`<pl:LicensorEmail><pl:LicensorName>Smuggled</pl:LicensorName></pl:LicensorEmail>` +
+			`</rdf:li></rdf:Seq></pl:Licensor>` +
+			`<d:creator><rdf:Seq><rdf:li>Good<smuggle:bad xmlns:smuggle="http://example.com/x">Bad</smuggle:bad></rdf:li></rdf:Seq></d:creator>` +
+			`</rdf:Description></rdf:RDF>`
+		got := parseXmpAttribution([]byte(raw))
+		assert.Empty(t, got.Licensors)
+		assert.Equal(t, []string{"Good"}, got.Authors)
+	})
+
+	t.Run("deep xml nesting is truncated", func(t *testing.T) {
+		var b strings.Builder
+		b.WriteString(`<rdf:RDF xmlns:rdf="` + rdfNS + `"><rdf:Description rdf:about="" xmlns:d="` + xmpNS + `">`)
+		for range maxXmpDepth + 10 {
+			b.WriteString("<a>")
+		}
+		b.WriteString(`<d:creator><rdf:Seq><rdf:li>Too Deep</rdf:li></rdf:Seq></d:creator>`)
+		for range maxXmpDepth + 10 {
+			b.WriteString("</a>")
+		}
+		b.WriteString(`</rdf:Description></rdf:RDF>`)
+		assert.Empty(t, parseXmpAttribution([]byte(b.String())).Authors)
+	})
+
+	t.Run("invalid links are dropped", func(t *testing.T) {
+		raw := `<rdf:RDF xmlns:rdf="` + rdfNS + `"><rdf:Description rdf:about=""` +
+			` xmlns:xr="` + xmpRightsNS + `" xmlns:ie="` + iptcExtNS + `" xmlns:pl="` + plusNS + `"` +
+			` xr:WebStatement="ftp://example.com/x"` +
+			` ie:DigitalSourceType="http://cv.iptc.org/newscodes/digitalsourcetype/"` +
+			` pl:LicensorName="Bad URL Licensor" pl:LicensorURL="javascript:alert(1)"/>` +
+			`</rdf:RDF>`
+		got := parseXmpAttribution([]byte(raw))
+		assert.Empty(t, got.WebStatement)
+		assert.Empty(t, got.DigitalSourceType)
+		assert.Equal(t, []attributionLicensor{{Name: "Bad URL Licensor"}}, got.Licensors)
+	})
+}
+
+func TestBuildAttributionXmpUsesElementsAndAttributes(t *testing.T) {
+	xmp := buildAttributionXmp(attribution{
+		Authors:   []string{"Author & <Co>"},
+		Credit:    "Credit",
+		Copyright: "Rights",
+		Licensors: []attributionLicensor{{
+			Name: "Licensor & <Co>",
+			URL:  "https://license.example/?a=1&b=2",
+		}},
+		WebStatement:      "https://rights.example/?a=1&b=2",
+		DigitalSourceType: "http://cv.iptc.org/newscodes/digitalsourcetype/digitalCapture",
+	})
+	require.NotEmpty(t, xmp)
+	info := parseTestXMP(t, xmp)
+	assert.Empty(t, info.forbidden)
+	assert.Equal(t, []string{"Author & <Co>"}, info.creators)
+	assert.Equal(t, "Credit", info.credit)
+	assert.Equal(t, "Rights", info.rights)
+	assert.Equal(t, []testLicensor{{name: "Licensor & <Co>", url: "https://license.example/?a=1&b=2"}}, info.licensors)
+	assert.Equal(t, "https://rights.example/?a=1&b=2", info.webStatement)
+	assert.Equal(t, "http://cv.iptc.org/newscodes/digitalsourcetype/digitalCapture", info.digitalSourceType)
+	text := string(xmp)
+	assert.Contains(t, text, "<plus:LicensorName>Licensor &amp; &lt;Co&gt;</plus:LicensorName>")
+	assert.Contains(t, text, ` xmpRights:WebStatement="https://rights.example/?a=1&amp;b=2"`)
+	assert.Contains(t, text, `Iptc4xmpExt:DigitalSourceType="http://cv.iptc.org/newscodes/digitalsourcetype/digitalCapture"`)
 }
