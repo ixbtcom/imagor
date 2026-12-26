@@ -453,6 +453,40 @@ Renders a text overlay onto the image with full multi-line and Pango font suppor
   </tr>
 </table>
 
+#### Bundled fonts (ixbt fork)
+
+The ixbt Docker image copies five OFL 1.1 TrueType fonts (with Cyrillic support) from `fonts/ixbt/` to `/usr/local/share/fonts/ixbt/` (`0644`), installs `fontconfig`, and rebuilds the cache with `FONTCONFIG_PATH=/etc/fonts fc-cache -f`. License text and copyright notices for all three families are bundled alongside the TTF files in `fonts/ixbt/text-preview-fonts-OFL.txt` (SIL Open Font License 1.1).
+
+| File | Fontconfig family | Style / FC weight | `font` argument example | Passed to Pango |
+|---|---|---|---|---|
+| `text-preview-montserrat-bold.ttf` | `Montserrat` | `Bold` / `200` | `Montserrat-Bold-56` | `Montserrat Bold 56` |
+| `text-preview-montserrat-semibold.ttf` | `Montserrat` | `SemiBold` / `180` | `Montserrat-SemiBold-36` | `Montserrat SemiBold 36` |
+| `text-preview-inter-regular.ttf` | `Inter` | `Regular` / `80` | `Inter-Regular-24` | `Inter Regular 24` |
+| `text-preview-inter-semibold.ttf` | `Inter` | `SemiBold` / `180` | `Inter-SemiBold-24` | `Inter SemiBold 24` |
+| `text-preview-jetbrains-mono-semibold.ttf` | `JetBrains Mono` | `SemiBold` / `180` | `JetBrains-Mono-SemiBold-20` | `JetBrains Mono SemiBold 20` |
+
+Implementation notes (`processor/vipsprocessor/filteroverlay.go`, `processor/vipsprocessor/util.go`):
+
+- `font` is URL query-unescaped and all `-` characters are replaced with spaces before passing to Pango.
+- `text` is URL query-unescaped; if prefixed with `b64:`, it is decoded as unpadded base64url (RFC 4648 §5). If decoding fails, the literal string is kept silently.
+- **`letter-spacing` is not supported**: `vips.TextOptions` exposes no letter-spacing field and `text()` has no argument for it.
+- `spacing` is line spacing in pixels and is only applied when `spacing > 0` (`0` and negative values are ignored).
+- `wrap` accepts `char`, `wordchar` / `word_char`, `none`, or defaults to `word`.
+- `align` accepts `centre` / `center`, `high` / `right`, or defaults to `low` (left).
+- `dpi` is only applied when `dpi > 0` (libvips defaults to `72`, so `1pt = 1px`).
+
+Cyrillic example (`«Проверка шрифтов: Ёё Йй Ъъ»`):
+
+```text
+/unsafe/1200x200/filters:format(png):text(b64:wqvQn9GA0L7QstC10YDQutCwINGI0YDQuNGE0YLQvtCyOiDQgdGRINCZ0Lkg0KrRisK7,40,center,Montserrat-Bold-56,ffffff,0,,1120,low,0,word,12,72)/color:202838
+```
+
+Verify fontconfig visibility as `nobody` (and optionally end-to-end Cyrillic PNG rendering with `imagor`):
+
+```bash
+./scripts/verify-ixbt-fonts.sh --imagor /usr/local/bin/imagor
+```
+
 ---
 
 ### `to_colorspace(profile)`

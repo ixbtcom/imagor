@@ -59,7 +59,25 @@ test:
     - go version && pkg-config --modversion vips
   script:
     - go build -o /tmp/imagor ./cmd/imagor/main.go
+    - chmod 0755 /tmp/imagor
     - /tmp/imagor -version
     # -p 1: root-package tests assert on 10-13 ms timings and lose the CPU race
     # against vipsprocessor when packages run in parallel on a shared runner.
     - go test -count=1 -p 1 ./...
+    - |
+      set -eu
+      if ! command -v fc-cache >/dev/null || ! command -v fc-list >/dev/null || ! command -v python3 >/dev/null; then
+        apt-get update -qq && apt-get install -y -qq --no-install-recommends fontconfig python3
+      fi
+      mkdir -p /usr/local/share/fonts/ixbt /var/cache/fontconfig
+      chmod 0777 /var/cache/fontconfig
+      cp fonts/ixbt/* /usr/local/share/fonts/ixbt/
+      chmod 0755 /usr/local/share/fonts/ixbt
+      chmod 0644 /usr/local/share/fonts/ixbt/*
+      FONTCONFIG_PATH=/etc/fonts fc-cache -f
+      ./scripts/verify-ixbt-fonts.sh --imagor /tmp/imagor --save-dir ixbt-fonts-smoke
+  artifacts:
+    when: always
+    expire_in: 1 week
+    paths:
+      - ixbt-fonts-smoke/

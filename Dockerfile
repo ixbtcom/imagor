@@ -40,6 +40,7 @@ RUN apt-get update \
   && apt-get upgrade -y \
   && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     curl \
+    fontconfig \
     media-types \
   && if [ "$ENABLE_MAGICK" = "true" ]; then \
     apt-get install -y --no-install-recommends imagemagick; \
@@ -49,6 +50,11 @@ RUN apt-get update \
   && chmod 777 /var/cache/fontconfig \
   && rm -rf /var/lib/apt/lists/* \
   && rm -rf /etc/fonts/conf.d/10-sub-pixel-rgb.conf /etc/fonts/conf.d/11-lcdfilter-default.conf
+
+COPY fonts/ixbt/ /usr/local/share/fonts/ixbt/
+RUN chmod 0755 /usr/local/share/fonts/ixbt \
+  && chmod 0644 /usr/local/share/fonts/ixbt/* \
+  && FONTCONFIG_PATH=/etc/fonts fc-cache -f
 
 COPY --from=builder /opt/imagor/bin/imagor /opt/imagor/bin/imagor
 RUN ln -s /opt/imagor/bin/imagor /usr/local/bin/imagor
