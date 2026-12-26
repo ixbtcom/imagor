@@ -469,7 +469,9 @@ Implementation notes (`processor/vipsprocessor/filteroverlay.go`, `processor/vip
 
 - `font` is URL query-unescaped and all `-` characters are replaced with spaces before passing to Pango.
 - `text` is URL query-unescaped; if prefixed with `b64:`, it is decoded as unpadded base64url (RFC 4648 §5). If decoding fails, the literal string is kept silently.
-- **`letter-spacing` is not supported**: `vips.TextOptions` exposes no letter-spacing field and `text()` has no argument for it.
+- **No dedicated `letter-spacing` parameter**: `vips.TextOptions` exposes no letter-spacing field and `text()` has no argument for it. However, libvips `text` parses **Pango markup**, verified in CI (`imagor-base:vips8.18.8-r23`):
+  - `<span letter_spacing="8192">Проверка</span>` renders with identical glyph pixel count (`changed=4385`, `bright=3760`) and wider bounding box (`bbox_w` `249` -> `305` px, `+56` px = 7 gaps × `8` px; Pango uses `1024` units per `pt`, so `1pt = 1px` at `72` DPI).
+  - Unescaped `<` or `&` fails Pango markup parsing with HTTP `406` (`{"message":"text: invalid markup in text","status":406}`). Always XML-escape plain user text (`&` -> `&amp;`, `<` -> `&lt;`, `>` -> `&gt;`) before base64url encoding when using `b64:`.
 - `spacing` is line spacing in pixels and is only applied when `spacing > 0` (`0` and negative values are ignored).
 - `wrap` accepts `char`, `wordchar` / `word_char`, `none`, or defaults to `word`.
 - `align` accepts `centre` / `center`, `high` / `right`, or defaults to `low` (left).
