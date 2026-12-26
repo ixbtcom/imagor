@@ -51,10 +51,11 @@ RUN apt-get update \
   && rm -rf /var/lib/apt/lists/* \
   && rm -rf /etc/fonts/conf.d/10-sub-pixel-rgb.conf /etc/fonts/conf.d/11-lcdfilter-default.conf
 
-COPY fonts/ixbt/ /usr/local/share/fonts/ixbt/
-RUN chmod 0755 /usr/local/share/fonts/ixbt \
-  && chmod 0644 /usr/local/share/fonts/ixbt/* \
-  && FONTCONFIG_PATH=/etc/fonts fc-cache -f
+COPY fonts/ixbt/ /tmp/ixbt-fonts/
+COPY scripts/install-ixbt-fonts.sh /tmp/install-ixbt-fonts.sh
+RUN chmod 0755 /tmp/install-ixbt-fonts.sh \
+  && /tmp/install-ixbt-fonts.sh /tmp/ixbt-fonts /usr/local/share/fonts/ixbt \
+  && rm -rf /tmp/ixbt-fonts /tmp/install-ixbt-fonts.sh
 
 COPY --from=builder /opt/imagor/bin/imagor /opt/imagor/bin/imagor
 RUN ln -s /opt/imagor/bin/imagor /usr/local/bin/imagor

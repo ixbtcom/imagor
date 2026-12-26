@@ -66,15 +66,10 @@ test:
     - go test -count=1 -p 1 ./...
     - |
       set -eu
-      if ! command -v fc-cache >/dev/null || ! command -v fc-list >/dev/null || ! command -v python3 >/dev/null; then
+      if ! command -v fc-cache >/dev/null || ! command -v fc-list >/dev/null || ! command -v fc-query >/dev/null || ! command -v python3 >/dev/null; then
         apt-get update -qq && apt-get install -y -qq --no-install-recommends fontconfig python3
       fi
-      mkdir -p /usr/local/share/fonts/ixbt /var/cache/fontconfig
-      chmod 0777 /var/cache/fontconfig
-      cp fonts/ixbt/* /usr/local/share/fonts/ixbt/
-      chmod 0755 /usr/local/share/fonts/ixbt
-      chmod 0644 /usr/local/share/fonts/ixbt/*
-      FONTCONFIG_PATH=/etc/fonts fc-cache -f
+      ./scripts/install-ixbt-fonts.sh fonts/ixbt /usr/local/share/fonts/ixbt
       ./scripts/verify-ixbt-fonts.sh --imagor /tmp/imagor --save-dir ixbt-fonts-smoke
   artifacts:
     when: always

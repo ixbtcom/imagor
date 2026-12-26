@@ -455,7 +455,7 @@ Renders a text overlay onto the image with full multi-line and Pango font suppor
 
 #### Bundled fonts (ixbt fork)
 
-The ixbt Docker image copies five OFL 1.1 TrueType fonts (with Cyrillic support) from `fonts/ixbt/` to `/usr/local/share/fonts/ixbt/` (`0644`), installs `fontconfig`, and rebuilds the cache with `FONTCONFIG_PATH=/etc/fonts fc-cache -f`. License text and copyright notices for all three families are bundled alongside the TTF files in `fonts/ixbt/text-preview-fonts-OFL.txt` (SIL Open Font License 1.1).
+The ixbt Docker image installs five OFL 1.1 TrueType fonts (with Cyrillic support) from `fonts/ixbt/` into `/usr/local/share/fonts/ixbt/` (`0644`) via `scripts/install-ixbt-fonts.sh` (shared with `.gitlab-ci.yml`, which validates the `-dev` image; this repo's GitLab CI has no Docker runtime-image build job). License text, copyright notices, and provenance metadata are in `fonts/ixbt/text-preview-fonts-OFL.txt` and `fonts/ixbt/PROVENANCE.md` (SIL Open Font License 1.1).
 
 | File | Fontconfig family | Style / FC weight | `font` argument example | Passed to Pango |
 |---|---|---|---|---|
@@ -481,10 +481,20 @@ Cyrillic example (`«Проверка шрифтов: Ёё Йй Ъъ»`):
 /unsafe/1200x200/filters:format(png):text(b64:wqvQn9GA0L7QstC10YDQutCwINGI0YDQuNGE0YLQvtCyOiDQgdGRINCZ0Lkg0KrRisK7,40,center,Montserrat-Bold-56,ffffff,0,,1120,low,0,word,12,72)/color:202838
 ```
 
-Verify fontconfig visibility as `nobody` (and optionally end-to-end Cyrillic PNG rendering with `imagor`):
+Verify fontconfig visibility, `lang=ru`, Cyrillic charset coverage, and `fc-match` as `nobody` against the runtime image (note: the runtime image contains neither `scripts/` nor `python3`, so mount the script for fontconfig-only verification):
 
 ```bash
-./scripts/verify-ixbt-fonts.sh --imagor /usr/local/bin/imagor
+docker run --rm --user root --entrypoint sh \
+  -v "$PWD/scripts:/mnt/scripts:ro" \
+  cr.ixbt.site/services/images/imagor:<tag> \
+  /mnt/scripts/verify-ixbt-fonts.sh
+```
+
+End-to-end Cyrillic PNG rendering (`--imagor`) requires the `-dev` image (or a host) with `fontconfig`, `python3`, fonts installed via `scripts/install-ixbt-fonts.sh`, and a built `imagor` binary, as run in `.gitlab-ci.yml`:
+
+```bash
+./scripts/install-ixbt-fonts.sh fonts/ixbt /usr/local/share/fonts/ixbt
+./scripts/verify-ixbt-fonts.sh --imagor /tmp/imagor --save-dir ixbt-fonts-smoke
 ```
 
 ---
